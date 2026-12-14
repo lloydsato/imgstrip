@@ -29,10 +29,17 @@ jobs:
           python-version: "3.12"
       - run: pip install -e . atheris
       - run: python fuzz/run.py --seeds corpus
-      - name: Fuzz (one minute; half an hour at night)
-        run: >
-          python fuzz/run.py ${{ matrix.target }} corpus/${{ matrix.target }}
-          -max_total_time=${{ github.event_name == 'schedule' && 1800 || 60 }} -rss_limit_mb=4096
+      # Atheris leaks memory while it fuzzes instrumented code (a traced comparison that returns an object, such as a
+      # numpy array, is never freed), so a single half-hour run of a fast target reaches the 4 GB limit within minutes
+      # and fails as out-of-memory without having found anything.  At night the half hour is split into two-minute
+      # runs that share the corpus: each starts with fresh memory, and the first failure stops the loop.
+      - name: Fuzz (one minute; half an hour at night, in two-minute runs)
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then runs=15 seconds=120; else runs=1 seconds=60; fi
+          for _ in $(seq "$runs"); do
+            python fuzz/run.py ${{ matrix.target }} corpus/${{ matrix.target }} \
+              -max_total_time="$seconds" -rss_limit_mb=4096
+          done
       - name: Keep the input that made it fail
         if: failure()
         uses: actions/upload-artifact@v4
