@@ -3,7 +3,7 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
-## [Unreleased]
+## [2.1.0]
 
 Faster, with nothing about what is checked changed: the picture is still rebuilt from its pixels, decoded in the
 sandbox, and every output must pass both stages of verification. Cleaned files are byte-identical to 2.0.9 in every
