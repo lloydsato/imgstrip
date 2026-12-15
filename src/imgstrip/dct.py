@@ -54,6 +54,10 @@ _WRITE_BAND_BLOCKS = 4096
 _WRITE_BYTES_PER_SYMBOL = 4
 _MAX_DC_DIFF = 2048  # an 8-bit image cannot produce a DC difference or an AC coefficient beyond these
 _MAX_AC = 1024
+# Progressive JPEGs from real encoders have about 10 scans; each scan costs a pass over every block in Python, so a
+# file of a few KB with thousands of tiny scans would keep a decoder busy for minutes (libjpeg-turbo limits the scan
+# count for the same reason).
+_MAX_SCANS = 100
 
 
 @dataclass
@@ -664,6 +668,8 @@ def read(data: bytes, max_pixels: int = 150_000_000) -> Frame:
         elif marker == 0xDA:
             if frame is None:
                 raise JpegError("scan before frame header")
+            if frame.scans >= _MAX_SCANS:
+                raise JpegError(f"more than {_MAX_SCANS} scans (a crafted file?)")
             end = _scan_end(data, pos)
             seen |= _decode_scan(frame, payload, data[pos:end], ri, dct, act, qts, planes)
             frame.scans += 1

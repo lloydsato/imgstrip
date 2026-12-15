@@ -151,6 +151,7 @@ class VerificationError(StripError):
 # The largest picture accepted unless --max-pixels says otherwise.  At about 16 bytes per pixel at the peak (more for
 # 16-bit pictures; docs/REFERENCE.md has the measured table) 150 megapixels already need over 2 GB; 1.2.4 allowed 300.
 DEFAULT_MAX_PIXELS = 150_000_000
+MAX_FRAMES = 10_000  # frames of one animation (GIF, APNG, WebP, AVIF): see Job._select_frames
 
 
 @dataclass
@@ -1159,6 +1160,10 @@ class _Job:
 
     def _select_frames(self, im: Image.Image, src: str, out: str):
         n = getattr(im, "n_frames", 1) or 1
+        # The pixel budget bounds frames x area, which allows millions of 1x1 frames; each frame costs far more in
+        # Python than its few bytes in the file, so the count has a limit of its own.
+        if n > MAX_FRAMES:
+            raise StripError(f"too many frames ({n}; the limit is {MAX_FRAMES})")
         indices = list(range(n))
         if im.format == "MPO" and n > 1:
             indices = [0]

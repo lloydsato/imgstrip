@@ -342,9 +342,11 @@ def clean_environment() -> dict[str, str]:
 
 
 def which(name: str) -> str | None:
-    """The absolute path of an installed program, or None.  A program found only in the current directory (a relative
-    ``PATH`` entry) is not used: the readers run on files this tool is about to judge."""
-    found = shutil.which(name)
+    """The absolute path of an installed program, or None.  A program found through a relative ``PATH`` entry (``.``,
+    ``bin``, an empty entry: places that depend on the current directory) or in the current directory is not used:
+    the readers run on files this tool is about to judge, often in a folder somebody else filled."""
+    entries = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    found = shutil.which(name, path=os.pathsep.join(e for e in entries if e and os.path.isabs(e)))
     if found is None:
         return None
     found = os.path.abspath(found)

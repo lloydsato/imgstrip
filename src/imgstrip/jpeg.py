@@ -18,9 +18,10 @@ import struct
 _DAC = 0xCC
 _ARITHMETIC_SOF = {0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 _DHT, _DQT = 0xC4, 0xDB
-# Copied as they are (their payload is trimmed to its defined length).  DQT and DHT are rewritten from the tables a
-# scan actually uses, so a table that is defined but never used, or redefined before use, cannot carry data.
-_KEEP = {m for m in range(0xC0, 0xD0) if m not in (0xC8, _DAC, _DHT)} | {0xDD}
+# Frame headers, copied as they are (their payload is trimmed to its defined length).  DQT, DHT and DRI are rewritten
+# from the values a scan actually uses, so a table or interval that is defined but never used, or redefined before
+# use, cannot carry data.
+_KEEP = {m for m in range(0xC0, 0xD0) if m not in (0xC8, _DAC, _DHT)}
 _JFIF = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
 
 
@@ -116,6 +117,11 @@ def rebuild(
     frame_sof = 0
     frame_comps: list[tuple[int, int]] = []  # (component id, quantisation slot)
     latched: set[int] = set()  # components whose quantisation table has been written
+    # The restart interval in force, and the one the output last declared.  Like DQT and DHT, a DRI is written only
+    # just before a scan that uses it and only when it changes, so DRI segments that a later one overrides before any
+    # scan (each with two free bytes) cannot carry data through.
+    dri_value = b"\x00\x00"
+    dri_written = b"\x00\x00"
     while True:
         if pos >= n:
             raise JpegError("missing end-of-image marker")
@@ -176,6 +182,9 @@ def rebuild(
                         huff += ht_defs[key]
             if huff:
                 body += _segment(_DHT, huff)
+            if dri_value != dri_written:
+                body += _segment(0xDD, dri_value)
+                dri_written = dri_value
             if sequential and len(payload) >= 4:
                 # A sequential scan always covers coefficients 0..63 in one pass, so decoders ignore these three
                 # bytes; write their standard values rather than copy whatever the original put there.
@@ -189,15 +198,16 @@ def rebuild(
                 raise JpegError("malformed arithmetic conditioning table")
             for i in range(0, len(payload), 2):
                 dac[payload[i]] = payload[i + 1]
+        elif marker == 0xDD:
+            if len(payload) < 2:
+                raise JpegError("short restart interval")
+            dri_value = payload[:2]
         elif marker in _KEEP:
-            if marker == 0xDD:
-                payload = payload[:2]
-            else:
-                if len(payload) < 6 or len(payload) < 6 + 3 * payload[5]:
-                    raise JpegError("short frame header")
-                payload = payload[: 6 + 3 * payload[5]]
-                frame_sof = marker
-                frame_comps = [(payload[6 + 3 * i], payload[8 + 3 * i]) for i in range(payload[5])]
+            if len(payload) < 6 or len(payload) < 6 + 3 * payload[5]:
+                raise JpegError("short frame header")
+            payload = payload[: 6 + 3 * payload[5]]
+            frame_sof = marker
+            frame_comps = [(payload[6 + 3 * i], payload[8 + 3 * i]) for i in range(payload[5])]
             if marker in (0xC0, 0xC1):
                 sequential = True
             if marker in _ARITHMETIC_SOF:
@@ -253,15 +263,23 @@ def _count_images(data: bytes, pos: int) -> int:
     start = data.find(b"\xff\xd8\xff", pos)
     while start >= 0:
         count += 1
-        end = _image_end(data, start)
-        start = data.find(b"\xff\xd8\xff", end if end is not None else start + 3)
+        end, reached = _image_walk(data, start)
+        # After an image that is not well formed, search on from the furthest byte its walk reached: the segments it
+        # walked are not searched again from every start-of-image pattern inside them (which made the work quadratic).
+        start = data.find(b"\xff\xd8\xff", end if end is not None else max(start + 3, reached))
     return count
 
 
 def _image_end(data: bytes, start: int) -> int | None:
     """Offset just past the end-of-image marker of the JPEG at ``start``, or None if it is not well formed."""
+    return _image_walk(data, start)[0]
+
+
+def _image_walk(data: bytes, start: int) -> tuple[int | None, int]:
+    """``_image_end``, and the furthest offset the walk reached."""
     n = len(data)
     pos = start + 2
+    reached = pos
     try:
         while pos + 1 < n and data[pos] == 0xFF:
             while pos < n and data[pos] == 0xFF:
@@ -269,18 +287,20 @@ def _image_end(data: bytes, start: int) -> int | None:
             marker = data[pos]
             pos += 1
             if marker == 0xD9:
-                return pos
+                return pos, pos
             if 0xD0 <= marker <= 0xD7 or marker == 0x01:
                 continue
             (length,) = struct.unpack_from(">H", data, pos)
             if length < 2:
-                return None
+                return None, reached
             pos += length
+            reached = min(pos, n)
             if marker == 0xDA:
                 pos = _scan_end(data, pos)
+                reached = pos
     except (struct.error, IndexError, JpegError):
         pass
-    return None
+    return None, reached
 
 
 def _scan_end(data: bytes, pos: int) -> int:

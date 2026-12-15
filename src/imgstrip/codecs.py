@@ -101,7 +101,8 @@ def decode_16bit(open_image, frame: int, kind: str) -> np.ndarray:
         return np.asarray(im)
 
     if kind == "PNM":
-        return decode_pnm16(open_image().fp)
+        im = open_image()
+        return decode_pnm16(im.fp, expected=im.size)
     if kind == "LA":
         # Gray+alpha 16-bit has 4 bytes per pixel, exactly like 8-bit RGBA, so
         # the raw RGBA unpacker returns every byte untouched.
@@ -126,8 +127,12 @@ def decode_16bit(open_image, frame: int, kind: str) -> np.ndarray:
     return hi
 
 
-def decode_pnm16(fp) -> np.ndarray:
-    """Binary PGM/PPM (P5/P6) with maxval > 255, scaled to the full 16-bit range."""
+def decode_pnm16(fp, expected: tuple[int, int] | None = None) -> np.ndarray:
+    """Binary PGM/PPM (P5/P6) with maxval > 255, scaled to the full 16-bit range.
+
+    ``expected``: the (width, height) that Pillow read from the same header, which the caller has checked against
+    --max-pixels.  The header is parsed again here; a file whose two readings differ is refused, so the array can
+    never be larger than the size that was checked."""
     fp.seek(0)
     data = fp.read()
     if data[:2] not in (b"P5", b"P6"):
@@ -138,7 +143,11 @@ def decode_pnm16(fp) -> np.ndarray:
         while pos < len(data) and data[pos : pos + 1].isspace():
             pos += 1
         if data[pos : pos + 1] == b"#":
-            pos = data.index(b"\n", pos) + 1
+            # A comment ends at a line feed or a carriage return, as in Pillow's reader.
+            ends = [i for i in (data.find(b"\n", pos), data.find(b"\r", pos)) if i >= 0]
+            if not ends:
+                raise ValueError("malformed PNM header")
+            pos = min(ends) + 1
             continue
         start = pos
         while pos < len(data) and data[pos : pos + 1].isdigit():
@@ -148,6 +157,8 @@ def decode_pnm16(fp) -> np.ndarray:
         fields.append(int(data[start:pos]))
     pos += 1  # exactly one whitespace byte separates header and raster
     width, height, maxval = fields
+    if expected is not None and (width, height) != tuple(expected):
+        raise ValueError("PNM header read two ways")
     if not 255 < maxval <= 65535:
         raise ValueError("unsupported PNM maxval")
     channels = 3 if data[:2] == b"P6" else 1

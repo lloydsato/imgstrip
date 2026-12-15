@@ -1191,13 +1191,15 @@
 
   // ---- the hash list: every file's hashes as a spreadsheet (CSV), built here and never sent anywhere ----
 
-  // One CSV cell. A cell a spreadsheet would run as a formula (it starts with = + - @ or a control character) gets a
-  // leading apostrophe, and a cell with a comma, quote or line break is quoted.
+  // One CSV cell. A cell a spreadsheet would run as a formula (it starts with = + - @, also after spaces or control
+  // characters, or with a tab or a carriage return) gets a leading apostrophe. A cell with a comma, a semicolon (the
+  // list separator of many locales, where a spreadsheet splits on it and a formula could start the new cell), a quote
+  // or a line break is quoted.
   function csvCell(value) {
     // Text-direction marks and zero-width characters make a name read differently from its letters: they are left out.
     let s = String(value === null || value === undefined ? '' : value).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, '');
-    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    if (/^[\s\x00-\x1f]*[=+\-@]|^[\t\r]/.test(s)) s = `'${s}`;
+    return /[",;\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
 
   function hashListCsv(items) {
