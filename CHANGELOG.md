@@ -3,7 +3,7 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
-## [Unreleased]
+## [2.1.1]
 
 Fixes from a security audit of 2.1.0: seventeen issues, none of which lets hidden data reach a cleaned file or
 escape the decoder sandbox. Three are of medium severity; each fix has a regression test that fails on 2.1.0.
