@@ -10,6 +10,7 @@ metadata or hidden data and (b) it shows the same picture.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import io
 import os
@@ -386,6 +387,79 @@ def _pillow_guard(collected: list[str], max_pixels: int = DEFAULT_MAX_PIXELS):
         msg = str(w.message)
         if msg not in collected:
             collected.append(msg)
+
+
+# Checks of a finished output that read it independently of each other can run side by side: zlib, Pillow's
+# decoders and numpy release the interpreter lock while they work.  Each check still runs to its end and must pass,
+# and the outcome is the one the checks give one after the other: the first to fail, in their order, is the error,
+# and each one's decoder warnings are reported in that order.  Small pictures are checked one after the other,
+# where a thread costs more than it saves.
+#
+# The check that holds whole pictures runs in the calling thread: a new thread allocates from a memory arena of its
+# own, which cannot reuse what this thread has just freed, so a large working set there would add to the peak.  What
+# runs beside it must keep little in memory.
+CONCURRENT_PIXELS = 1 << 20
+# Outputs whose structural walk decompresses the picture data; the others' walks take a few milliseconds.
+_INFLATING_WALK = frozenset({"PNG", "TIFF", "GIF"})
+
+
+def _all_pass(steps: list, concurrent: bool, here: int = 0) -> None:
+    """Run every step, ``steps[here]`` in this thread; raise what the first of them (in order) to fail raised."""
+    if not concurrent or len(steps) < 2:
+        for step in steps:
+            step()
+        return
+    failures: list[BaseException | None] = [None] * len(steps)
+    caught: list[list] = [[] for _ in steps]
+
+    def run(i: int) -> None:
+        sinks = _guard_local.__dict__.setdefault("sinks", [])
+        sinks.append(caught[i])  # this step's warnings, kept apart until they can be put in order
+        try:
+            steps[i]()
+        except Exception as exc:
+            failures[i] = exc
+        finally:
+            sinks.pop()
+
+    def helper(i: int) -> None:
+        try:
+            run(i)
+        except BaseException as exc:  # nothing may escape a helper thread unreported
+            failures[i] = exc
+
+    threads = [threading.Thread(target=helper, args=(i,), daemon=True) for i in range(len(steps)) if i != here]
+    for thread in threads:
+        thread.start()
+    run(here)  # an interrupt stops this one at once
+    for thread in threads:
+        thread.join()
+    sinks = getattr(_guard_local, "sinks", None)
+    for i, failure in enumerate(failures):
+        if sinks:
+            sinks[-1].extend(caught[i])
+        if failure is not None:
+            raise failure
+
+
+# --optimize tries several PNG filter strategies.  zlib and numpy release the interpreter lock while they work, so
+# where files are cleaned one at a time the strategies are tried side by side.  The command line's batch workers
+# already keep a core each busy and try them one after another (set_trial_threads).
+_trial_threads = min(4, os.cpu_count() or 1)
+
+
+def set_trial_threads(count: int) -> None:
+    """How many --optimize trials this process may run at once (1: one after another)."""
+    global _trial_threads
+    _trial_threads = max(1, count)
+
+
+def _each(work, items: tuple) -> list:
+    """``[work(item) for item in items]``, in that order, on up to ``_trial_threads`` threads."""
+    if _trial_threads < 2 or len(items) < 2:
+        return [work(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(min(_trial_threads, len(items))) as pool:
+        return list(pool.map(work, items))
 
 
 def open_image(data: bytes) -> Image.Image:
@@ -1734,16 +1808,21 @@ class _Job:
         elif mode in ("L", "LA", "RGB", "RGBA"):
             arr, depth, ctype = np.asarray(img), 8, {"L": 0, "LA": 4, "RGB": 2, "RGBA": 6}[mode]
         elif mode == "I;16":
-            arr, depth, ctype = np.asarray(img).astype(np.uint16), 16, 0
+            arr, depth, ctype = np.asarray(img).astype(">u2"), 16, 0  # the encoders' byte order, converted once
             if frame.key is not None:
                 trns = struct.pack(">H", frame.key)
         else:
             return []
-        trials = []
-        for strategy in ("adaptive", "none", "paeth", "up"):
-            for zs in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
-                trials.append(codecs.encode_png(arr, depth, ctype, palette, trns, self.embed_icc, strategy, 9, zs))
-        return trials
+        zstrategies = (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED)
+        # Each trial keeps the smaller of its two files (the first if they are as long), so the caller's min() picks
+        # what it would among all eight, and only half of them are held at once.
+        return _each(
+            lambda strategy: min(
+                codecs.encode_png_each(arr, depth, ctype, palette, trns, self.embed_icc, strategy, 9, zstrategies),
+                key=len,
+            ),
+            ("adaptive", "none", "paeth", "up"),
+        )
 
     def _reduce_png(self, frame: Frame) -> Frame:
         """Lossless colour-type reduction (fewer channels / palette) for PNG."""
@@ -1935,12 +2014,15 @@ class _Job:
         arr = frame.array
         if out == "PNG":
             ctype = {1: 0, 2: 4, 3: 2, 4: 6}[arr.shape[2]]
-            data = codecs.encode_png(arr, 16, ctype, icc=self.embed_icc)
             if self.opts.optimize:
-                trials = [
-                    codecs.encode_png(arr, 16, ctype, icc=self.embed_icc, strategy=s) for s in ("none", "paeth", "up")
-                ]
-                data = min([data] + trials, key=len)
+                rows = arr.astype(">u2")  # the encoders' byte order, converted once for all the trials
+                tried = _each(
+                    lambda s: codecs.encode_png(rows, 16, ctype, icc=self.embed_icc, strategy=s),
+                    ("adaptive", "none", "paeth", "up"),
+                )
+                data = min(tried, key=len)
+            else:
+                data = codecs.encode_png(arr, 16, ctype, icc=self.embed_icc)
         else:
             data = codecs.encode_tiff16(arr, icc=self.embed_icc)
         return data, [frame], True
@@ -1948,6 +2030,24 @@ class _Job:
     # -- verification -----------------------------------------------------------
 
     def _verify(self, data: bytes, out: str, expected: list[Frame], exact: bool) -> None:
+        tolerance = 0.0 if exact else 4.0 + (100 - self._quality(out)) * 0.4
+        # The structural walk keeps little in memory, so it runs beside Pillow's decode where it takes long enough to
+        # be worth a thread (it decompresses the picture data).  The independent readers wait until that decode has
+        # been released: each holds a copy of the compressed data or whole pictures, and beside it they would raise
+        # the peak (docs/REFERENCE.md, Memory) by up to a third.
+        _all_pass(
+            [
+                lambda: self._verify_structure(data, out, expected),
+                lambda: self._verify_pixels(data, out, expected, exact, tolerance),
+            ],
+            out in _INFLATING_WALK and sum(f.size[0] * f.size[1] for f in expected) >= CONCURRENT_PIXELS,
+            here=1,
+        )
+        if out in ("PNG", "BMP") or (out == "JPEG" and self.opts.independent_jpeg):
+            self._independent_check(data, out, expected, tolerance)
+
+    def _verify_structure(self, data: bytes, out: str, expected: list[Frame]) -> None:
+        """Stage 1: the strict parser accounts for every part of the output, which is in the writer's own layout."""
         report = inspect_bytes(data)
         if report.format != out:
             raise VerificationError(f"output is not a valid {out} file ({report.format})")
@@ -1973,6 +2073,9 @@ class _Job:
         departures = canonical_form_problems(data, out)
         if departures:
             raise VerificationError("output departs from the writer's layout: " + "; ".join(departures))
+
+    def _verify_pixels(self, data: bytes, out: str, expected: list[Frame], exact: bool, tolerance: float) -> None:
+        """Stage 2: Pillow decodes the output, which must show the frames as written (exactly, when lossless)."""
         try:
             check = open_image(data)
         except StripError as exc:
@@ -1980,7 +2083,6 @@ class _Job:
         n = getattr(check, "n_frames", 1) or 1
         if n != len(expected):
             raise VerificationError(f"output has {n} frame(s), expected {len(expected)}")
-        tolerance = 0.0 if exact else 4.0 + (100 - self._quality(out)) * 0.4
         for i, frame in enumerate(expected):
             if i:
                 check.seek(i)
@@ -2018,9 +2120,6 @@ class _Job:
                 )
             self._check_blocks(i, blocks, out)
         check.close()  # Pillow's decode is no longer needed while the independent reader works
-        del check
-        if out in ("PNG", "BMP") or (out == "JPEG" and self.opts.independent_jpeg):
-            self._independent_check(data, out, expected, tolerance)
 
     def _independent_check(self, data: bytes, out: str, expected: list[Frame], tolerance: float) -> None:
         """Stage 2 again, with a reader that shares no code with Pillow or with imgstrip's encoders (refdecode)."""

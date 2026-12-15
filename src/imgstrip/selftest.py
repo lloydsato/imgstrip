@@ -25,7 +25,7 @@ import tempfile
 import time
 
 from . import fixtures, oracles, sandbox
-from .core import OUTPUT_FORMATS, Options, StripError, dct_mode, heif_available, strip_image
+from .core import OUTPUT_FORMATS, Options, StripError, dct_mode, heif_available, set_trial_threads, strip_image
 from .inspect import inspect_bytes
 
 # exiftool groups that only describe file structure.
@@ -238,6 +238,7 @@ def _credential_self_test(fx: dict, verbose: bool) -> tuple[int, list[str]]:
 def _init_worker(sandboxed: bool, require: bool) -> None:
     sandbox.set_default(sandboxed)
     sandbox.set_require(require)
+    set_trial_threads(1)  # each worker already keeps a core busy
 
 
 def _sandbox_self_test() -> list[str]:

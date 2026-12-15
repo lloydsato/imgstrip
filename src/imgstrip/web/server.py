@@ -1776,6 +1776,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_sandbox:
         sandbox.set_require(True)
     sandbox.announce_degraded()
+    sandbox.prestart(2)  # the page scans two files at a time: their sandboxes start before the first is dropped
     sweep_stale_sessions()
     httpd, session = make_server(args.port)
     httpd.any_user = args.any_user

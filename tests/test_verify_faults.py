@@ -22,6 +22,13 @@ from imgstrip import core, fixtures, inspect_bytes, jpeg
 from imgstrip.core import Options, VerificationError, strip_image
 
 
+@pytest.fixture(autouse=True, params=["one after another", "side by side"])
+def checks(request, monkeypatch):
+    """Every fault must be refused with the same message whether the output's checks run one after another (small
+    pictures) or side by side (large ones; see core._all_pass)."""
+    monkeypatch.setattr(core, "CONCURRENT_PIXELS", 1 << 62 if request.param == "one after another" else 0)
+
+
 def photo_png(w: int = 96, h: int = 64) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(fixtures.photo(w, h)).save(buf, "PNG")

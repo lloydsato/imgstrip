@@ -1168,34 +1168,63 @@ class _Process:
 class _Pool:
     def __init__(self):
         self.lock = threading.Lock()
+        self.ready = threading.Condition(self.lock)  # notified when a spare has started (or failed to)
         self.idle: list[_Process] = []
+        self.starting = 0  # spares being started
         self.pid = os.getpid()
 
     def acquire(self) -> _Process:
         with self.lock:
-            if self.pid != os.getpid():  # forked: those zygotes belong to the parent process
-                self.idle, self.pid = [], os.getpid()
-            while self.idle:
-                proc = self.idle.pop()
-                if proc.alive():
+            if self.pid != os.getpid():  # forked: those zygotes (and the threads starting spares) are the parent's
+                self.idle, self.starting, self.pid = [], 0, os.getpid()
+            proc = None
+            while True:
+                while self.idle:
+                    proc = self.idle.pop()
+                    if proc.alive():
+                        break
+                    proc = None
+                if proc is not None or not self.starting:
                     break
-            else:
-                proc = None
+                self.ready.wait()  # a spare is on its way, which is sooner than starting another
         proc = proc or _Process()
         if proc.one_shot:  # keep the next one starting while this one works
             threading.Thread(target=self._spare, daemon=True).start()
         return proc
 
-    def _spare(self) -> None:
+    def _spare(self, counted: bool = False) -> None:
+        if not counted:
+            with self.lock:
+                self.starting += 1
+        proc = None
+        kept = False
         try:
             proc = _Process()
         except StripError:
-            return
+            pass
+        finally:
+            with self.lock:
+                self.starting -= 1
+                if proc is not None and len(self.idle) < 2:
+                    self.idle.append(proc)
+                    kept = True
+                self.ready.notify_all()
+        if proc is not None and not kept:
+            proc.close()
+
+    def prestart(self, count: int) -> None:
         with self.lock:
-            if len(self.idle) < 2:
-                self.idle.append(proc)
-                return
-        proc.close()
+            if self.pid != os.getpid():
+                self.idle, self.starting, self.pid = [], 0, os.getpid()
+            wanted = min(count, 2) - len(self.idle) - self.starting
+            self.starting += max(0, wanted)  # counted now, so a job that comes first waits for these
+        for _ in range(wanted):
+            try:
+                threading.Thread(target=self._spare, args=(True,), daemon=True).start()
+            except RuntimeError:  # no thread to start it: a job then starts its own, as without prestart
+                with self.lock:
+                    self.starting -= 1
+                    self.ready.notify_all()
 
     def release(self, proc: _Process) -> None:
         if proc.retired and not proc.one_shot and proc.pid == os.getpid():
@@ -1221,6 +1250,16 @@ class _Pool:
 
 _POOL = _Pool()
 atexit.register(_POOL.close)
+
+
+def prestart(count: int = 1) -> None:
+    """Start up to ``count`` (at most 2) zygotes in the background, so that the first jobs need not wait about 0.2 s
+    for one; a job that comes while one is starting waits for it instead of starting another.  Nothing happens
+    when the sandbox is off, or when enough are idle or starting already."""
+    if enabled():
+        _POOL.prestart(count)
+
+
 _LAST = threading.local()
 
 

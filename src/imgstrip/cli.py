@@ -29,6 +29,7 @@ from .core import (
     check_accepted,
     inspect_isolated,
     set_accepted,
+    set_trial_threads,
     strip_image,
 )
 from .fileio import replace_atomic, write_new
@@ -607,6 +608,15 @@ def _worker_count(requested: int | None, tasks: int, per_job: int | None = None)
     if available:
         workers = max(1, min(workers, int(available * 0.75) // (per_job + WORKER_OVERHEAD)))
     return workers
+
+
+def _in_process(args, tasks: list) -> bool:
+    """Whether the files will certainly be worked on in this process, one at a time (see ``_worker_count``)."""
+    if STDIO in args.paths or len(tasks) < 2:
+        return True
+    if args.jobs is not None:
+        return args.jobs == 1
+    return len(tasks) < AUTO_PARALLEL_MIN
 
 
 # Measured with scripts/memory_table.py (docs/REFERENCE.md): the larger of the two processes' peaks, per pixel, with
@@ -1660,6 +1670,7 @@ def _init_worker(sandboxed: bool, require: bool, max_bytes: int, accept: str | N
     global _MAX_BYTES
     sandbox.set_default(sandboxed)
     sandbox.set_require(require)
+    set_trial_threads(1)  # each worker already keeps a core busy
     _MAX_BYTES = max_bytes
     if accept is not None:
         names = _accept_names(accept)
@@ -1781,6 +1792,10 @@ def main(argv: list[str] | None = None) -> int:
             args.format = named.lower()
 
     options = options_from_args(args)
+    if tasks and _in_process(args, tasks):
+        # Its decoder sandbox can start while the rest is set up (a signing or record key loaded, its passphrase
+        # asked for); worker processes start their own.
+        sandbox.prestart()
     reporter = Reporter(args)
     counts = {
         "cleaned": 0,
