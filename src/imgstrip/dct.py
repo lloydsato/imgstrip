@@ -20,6 +20,7 @@ JPEG, coefficients no 8-bit image can produce) raises ``JpegError``; callers mus
 from __future__ import annotations
 
 import re
+import sys
 from array import array
 from dataclasses import dataclass, field
 
@@ -105,6 +106,82 @@ def _build_lut(counts: list[int], symbols: list[int]) -> list[int]:
     return lut.tolist()
 
 
+def _build_fast(counts: list[int], symbols: list[int], ac: bool) -> list:
+    """16-bit look-ahead table that also resolves the value bits that follow a code, when they fit in the window.
+
+    Each entry is None where no code starts (an invalid code), or a tuple (bits, run, value):
+
+    * DC, value bits fit:     (code length + size, 0, the difference, 0 for size 0)
+    * DC, they do not:        (code length, size, None)
+    * AC, value bits fit:     (code length + size, run + 1, the coefficient)
+    * AC, they do not:        (code length, the symbol, None)
+    * AC, size 0:             (code length, 16 for ZRL or the run of an end-of-band, 0)
+
+    The decoders read the same bits in the same order as with ``_build_lut``; this only saves the steps of reading
+    a short value separately.  It refuses the same tables as ``_build_lut``, with the same errors.
+    """
+    if sum(counts) != len(symbols) or len(symbols) > 256:
+        raise JpegError("malformed Huffman table")
+    out: list = []
+    code = 0
+    k = 0
+    for length in range(1, 17):
+        for _ in range(counts[length - 1]):
+            if code >= (1 << length):
+                raise JpegError("oversubscribed Huffman table")
+            code += 1
+            sym = symbols[k]
+            k += 1
+            span = 1 << (16 - length)
+            size, run = (sym & 15, sym >> 4) if ac else (sym, 0)
+            if not size:
+                out += [(length, (16 if run == 15 else run) if ac else 0, 0)] * span
+            elif length + size <= 16:
+                reps = 1 << (16 - length - size)
+                half, top = 1 << (size - 1), (1 << size) - 1
+                advance = run + 1 if ac else 0
+                for raw in range(1 << size):
+                    out += [(length + size, advance, raw if raw >= half else raw - top)] * reps
+            else:
+                out += [(length, sym if ac else size, None)] * span
+        code <<= 1
+    out += [None] * (65536 - len(out))
+    return out
+
+
+class _Huffman:
+    """One Huffman table, in the two forms the decoders use: ``fast`` (built, and the table checked, when it is
+    defined) and ``lut`` (built when a progressive refinement scan first needs it)."""
+
+    __slots__ = ("counts", "symbols", "fast", "_lut")
+
+    def __init__(self, counts: list[int], symbols: list[int], ac: bool):
+        self.counts, self.symbols = counts, symbols
+        self.fast = _build_fast(counts, symbols, ac)
+        self._lut: list[int] | None = None
+
+    @property
+    def lut(self) -> list[int]:
+        if self._lut is None:
+            self._lut = _build_lut(self.counts, self.symbols)
+        return self._lut
+
+
+_WORD = next(code for code in "IL" if array(code).itemsize == 4)
+
+
+def _words(part: bytes) -> array:
+    """Entropy-coded data as big-endian 32-bit words, the last one padded with zero bits.
+
+    The decoders read zeros past the end (as from padding), and ``_refill_check`` then tells data that ran out.
+    """
+    words = array(_WORD)
+    words.frombytes(part + bytes(-len(part) % 4))
+    if sys.byteorder == "little":
+        words.byteswap()
+    return words
+
+
 def _parse_dht(payload: bytes, dc: dict, ac: dict) -> None:
     pos = 0
     while pos < len(payload):
@@ -120,7 +197,7 @@ def _parse_dht(payload: bytes, dc: dict, ac: dict) -> None:
             raise JpegError("truncated Huffman table")
         if tc == 0 and any(s > 15 for s in symbols):
             raise JpegError("bad DC Huffman symbol")
-        (dc if tc == 0 else ac)[th] = _build_lut(counts, symbols)
+        (dc if tc == 0 else ac)[th] = _Huffman(counts, symbols, tc == 1)
         pos += 17 + n
 
 
@@ -214,105 +291,119 @@ def _refill_check(pos: int, cnt: int, real: int) -> int:
     return real - (used + 7) // 8
 
 
-def _decode_sequential(data, real, slots, bases, dcl, acl, planes):
-    zz = ZIGZAG
-    buf = cnt = pos = 0
+# The scan decoders.  ``words`` is the scan's data as ``_words`` gives it and ``real`` its length in bytes; each keeps
+# a bit buffer refilled 32 bits at a time, so the look-ahead window and the value bits that follow a code (at most 31
+# bits together) are always in it, and returns ``_refill_check``'s count of bytes it did not use.  ``k`` is the zig-zag
+# index of the next coefficient; _ZZ1[k] is the natural index of coefficient k - 1, so stepping over a run and past
+# the coefficient written is one addition.
+_ZZ1 = (0,) + ZIGZAG
+
+
+def _decode_sequential(words, real, slots, bases, dcl, acl, planes):
+    zz1 = _ZZ1
+    nw = len(words)
+    buf = cnt = wi = 0
     preds = [0] * len(planes)
     try:
         for slot, base in zip(slots, bases, strict=True):
             plane = planes[slot]
             if cnt < 32:
-                buf = ((buf & ((1 << cnt) - 1)) << 32) | int.from_bytes(data[pos : pos + 4], "big")
-                pos += 4
+                buf = ((buf & ((1 << cnt) - 1)) << 32) | (words[wi] if wi < nw else 0)
+                wi += 1
                 cnt += 32
-            e = dcl[slot][(buf >> (cnt - 16)) & 0xFFFF]
-            if not e:
-                raise JpegError("invalid Huffman code")
-            cnt -= e >> 8
-            s = e & 0xFF
-            if s:
+            n, s, v = dcl[slot][(buf >> (cnt - 16)) & 0xFFFF]
+            cnt -= n
+            if v is None:  # the value bits go past the look-ahead window
                 cnt -= s
                 v = (buf >> cnt) & ((1 << s) - 1)
                 if v < (1 << (s - 1)):
                     v -= (1 << s) - 1
+            if v:
                 preds[slot] += v
             plane[base] = preds[slot]
             ac = acl[slot]
             k = 1
             while k < 64:
                 if cnt < 32:
-                    buf = ((buf & ((1 << cnt) - 1)) << 32) | int.from_bytes(data[pos : pos + 4], "big")
-                    pos += 4
+                    buf = ((buf & ((1 << cnt) - 1)) << 32) | (words[wi] if wi < nw else 0)
+                    wi += 1
                     cnt += 32
-                e = ac[(buf >> (cnt - 16)) & 0xFFFF]
-                if not e:
-                    raise JpegError("invalid Huffman code")
-                cnt -= e >> 8
-                rs = e & 0xFF
-                s = rs & 15
-                if s:
-                    k += rs >> 4
-                    if k > 63:
+                n, r, v = ac[(buf >> (cnt - 16)) & 0xFFFF]
+                cnt -= n
+                if v:
+                    k += r
+                    if k > 64:
+                        raise JpegError("coefficient index out of range")
+                    plane[base + zz1[k]] = v
+                elif v is None:  # the value bits go past the look-ahead window
+                    s = r & 15
+                    k += (r >> 4) + 1
+                    if k > 64:
                         raise JpegError("coefficient index out of range")
                     cnt -= s
                     v = (buf >> cnt) & ((1 << s) - 1)
                     if v < (1 << (s - 1)):
                         v -= (1 << s) - 1
-                    plane[base + zz[k]] = v
-                    k += 1
-                elif rs == 0xF0:
+                    plane[base + zz1[k]] = v
+                elif r == 16:  # ZRL
                     k += 16
                 else:  # EOB (libjpeg also ends the block on 0x10..0xE0)
                     break
     except OverflowError:
         raise JpegError("coefficient out of range") from None
-    return _refill_check(pos, cnt, real)
+    except TypeError:  # an entry of None: no code starts with these bits
+        raise JpegError("invalid Huffman code") from None
+    return _refill_check(wi * 4, cnt, real)
 
 
-def _decode_dc_first(data, real, slots, bases, dcl, planes, al):
-    buf = cnt = pos = 0
+def _decode_dc_first(words, real, slots, bases, dcl, planes, al):
+    nw = len(words)
+    buf = cnt = wi = 0
     preds = [0] * len(planes)
     try:
         for slot, base in zip(slots, bases, strict=True):
             if cnt < 32:
-                buf = ((buf & ((1 << cnt) - 1)) << 32) | int.from_bytes(data[pos : pos + 4], "big")
-                pos += 4
+                buf = ((buf & ((1 << cnt) - 1)) << 32) | (words[wi] if wi < nw else 0)
+                wi += 1
                 cnt += 32
-            e = dcl[slot][(buf >> (cnt - 16)) & 0xFFFF]
-            if not e:
-                raise JpegError("invalid Huffman code")
-            cnt -= e >> 8
-            s = e & 0xFF
-            if s:
+            n, s, v = dcl[slot][(buf >> (cnt - 16)) & 0xFFFF]
+            cnt -= n
+            if v is None:
                 cnt -= s
                 v = (buf >> cnt) & ((1 << s) - 1)
                 if v < (1 << (s - 1)):
                     v -= (1 << s) - 1
+            if v:
                 preds[slot] += v
             planes[slot][base] = preds[slot] << al
     except OverflowError:
         raise JpegError("coefficient out of range") from None
-    return _refill_check(pos, cnt, real)
+    except TypeError:
+        raise JpegError("invalid Huffman code") from None
+    return _refill_check(wi * 4, cnt, real)
 
 
-def _decode_dc_refine(data, real, slots, bases, planes, al):
-    buf = cnt = pos = 0
+def _decode_dc_refine(words, real, slots, bases, planes, al):
+    nw = len(words)
+    buf = cnt = wi = 0
     p1 = 1 << al
     for slot, base in zip(slots, bases, strict=True):
         if cnt < 1:
-            buf = int.from_bytes(data[pos : pos + 4], "big")
-            pos += 4
+            buf = words[wi] if wi < nw else 0
+            wi += 1
             cnt = 32
         cnt -= 1
         if (buf >> cnt) & 1:
             planes[slot][base] |= p1
-    return _refill_check(pos, cnt, real)
+    return _refill_check(wi * 4, cnt, real)
 
 
-def _decode_ac_first(data, real, bases, ac, plane, ss, se, al):
-    zz = ZIGZAG
-    buf = cnt = pos = 0
+def _decode_ac_first(words, real, bases, ac, plane, ss, se, al):
+    zz1 = _ZZ1
+    nw = len(words)
+    buf = cnt = wi = 0
     eobrun = 0
+    end = se + 1
     try:
         for base in bases:
             if eobrun:
@@ -321,28 +412,29 @@ def _decode_ac_first(data, real, bases, ac, plane, ss, se, al):
             k = ss
             while k <= se:
                 if cnt < 32:
-                    buf = ((buf & ((1 << cnt) - 1)) << 32) | int.from_bytes(data[pos : pos + 4], "big")
-                    pos += 4
+                    buf = ((buf & ((1 << cnt) - 1)) << 32) | (words[wi] if wi < nw else 0)
+                    wi += 1
                     cnt += 32
-                e = ac[(buf >> (cnt - 16)) & 0xFFFF]
-                if not e:
-                    raise JpegError("invalid Huffman code")
-                cnt -= e >> 8
-                rs = e & 0xFF
-                r, s = rs >> 4, rs & 15
-                if s:
+                n, r, v = ac[(buf >> (cnt - 16)) & 0xFFFF]
+                cnt -= n
+                if v:
                     k += r
-                    if k > se:
+                    if k > end:
+                        raise JpegError("coefficient index out of range")
+                    plane[base + zz1[k]] = v << al
+                elif v is None:
+                    s = r & 15
+                    k += (r >> 4) + 1
+                    if k > end:
                         raise JpegError("coefficient index out of range")
                     cnt -= s
                     v = (buf >> cnt) & ((1 << s) - 1)
                     if v < (1 << (s - 1)):
                         v -= (1 << s) - 1
-                    plane[base + zz[k]] = v << al
-                    k += 1
-                elif r == 15:
+                    plane[base + zz1[k]] = v << al
+                elif r == 16:  # ZRL
                     k += 16
-                else:
+                else:  # end of band, and a run of further blocks that have none in this band
                     eobrun = 1 << r
                     if r:
                         cnt -= r
@@ -351,12 +443,15 @@ def _decode_ac_first(data, real, bases, ac, plane, ss, se, al):
                     break
     except OverflowError:
         raise JpegError("coefficient out of range") from None
-    return _refill_check(pos, cnt, real)
+    except TypeError:
+        raise JpegError("invalid Huffman code") from None
+    return _refill_check(wi * 4, cnt, real)
 
 
-def _decode_ac_refine(data, real, bases, ac, plane, ss, se, al):
+def _decode_ac_refine(words, real, bases, ac, plane, ss, se, al):
     zz = ZIGZAG
-    buf = cnt = pos = 0
+    nw = len(words)
+    buf = cnt = wi = 0
     eobrun = 0
     p1 = 1 << al
     m1 = -1 << al
@@ -366,8 +461,8 @@ def _decode_ac_refine(data, real, bases, ac, plane, ss, se, al):
             if not eobrun:
                 while k <= se:
                     if cnt < 32:
-                        buf = ((buf & ((1 << cnt) - 1)) << 32) | int.from_bytes(data[pos : pos + 4], "big")
-                        pos += 4
+                        buf = ((buf & ((1 << cnt) - 1)) << 32) | (words[wi] if wi < nw else 0)
+                        wi += 1
                         cnt += 32
                     e = ac[(buf >> (cnt - 16)) & 0xFFFF]
                     if not e:
@@ -391,8 +486,8 @@ def _decode_ac_refine(data, real, bases, ac, plane, ss, se, al):
                         cur = plane[i]
                         if cur:
                             if cnt < 1:
-                                buf = int.from_bytes(data[pos : pos + 4], "big")
-                                pos += 4
+                                buf = (words[wi] if wi < nw else 0)
+                                wi += 1
                                 cnt = 32
                             cnt -= 1
                             if (buf >> cnt) & 1 and not cur & p1:
@@ -413,8 +508,8 @@ def _decode_ac_refine(data, real, bases, ac, plane, ss, se, al):
                     cur = plane[i]
                     if cur:
                         if cnt < 1:
-                            buf = int.from_bytes(data[pos : pos + 4], "big")
-                            pos += 4
+                            buf = (words[wi] if wi < nw else 0)
+                            wi += 1
                             cnt = 32
                         cnt -= 1
                         if (buf >> cnt) & 1 and not cur & p1:
@@ -423,7 +518,7 @@ def _decode_ac_refine(data, real, bases, ac, plane, ss, se, al):
                 eobrun -= 1
     except OverflowError:
         raise JpegError("coefficient out of range") from None
-    return _refill_check(pos, cnt, real)
+    return _refill_check(wi * 4, cnt, real)
 
 
 def _decode_scan(frame: Frame, payload: bytes, entropy: bytes, ri: int, dct: dict, act: dict, qts: dict, planes):
@@ -479,34 +574,34 @@ def _decode_scan(frame: Frame, payload: bytes, entropy: bytes, ri: int, dct: dic
     for n, part in enumerate(parts):
         part = _STUFFED.sub(b"\xff", part.rstrip(b"\xff"))
         real = len(part)
-        data = part + bytes(16)
+        words = _words(part)
         sl = slot_list[n * per : (n + 1) * per]
         bs = base_list[n * per : (n + 1) * per]
         if not progressive:
             try:
-                dcl = [dct[t] for t in td]
-                acl = [act[t] for t in ta]
+                dcl = [dct[t].fast for t in td]
+                acl = [act[t].fast for t in ta]
             except KeyError:
                 raise JpegError("scan uses an undefined Huffman table") from None
-            frame.slack += _decode_sequential(data, real, sl, bs, dcl, acl, scan_planes)
+            frame.slack += _decode_sequential(words, real, sl, bs, dcl, acl, scan_planes)
         elif ss == 0:
             if ah:
-                frame.slack += _decode_dc_refine(data, real, sl, bs, scan_planes, al)
+                frame.slack += _decode_dc_refine(words, real, sl, bs, scan_planes, al)
             else:
                 try:
-                    dcl = [dct[t] for t in td]
+                    dcl = [dct[t].fast for t in td]
                 except KeyError:
                     raise JpegError("scan uses an undefined Huffman table") from None
-                frame.slack += _decode_dc_first(data, real, sl, bs, dcl, scan_planes, al)
+                frame.slack += _decode_dc_first(words, real, sl, bs, dcl, scan_planes, al)
         else:
             try:
                 ac = act[ta[0]]
             except KeyError:
                 raise JpegError("scan uses an undefined Huffman table") from None
             if ah:
-                frame.slack += _decode_ac_refine(data, real, bs, ac, scan_planes[0], ss, se, al)
+                frame.slack += _decode_ac_refine(words, real, bs, ac.lut, scan_planes[0], ss, se, al)
             else:
-                frame.slack += _decode_ac_first(data, real, bs, ac, scan_planes[0], ss, se, al)
+                frame.slack += _decode_ac_first(words, real, bs, ac.fast, scan_planes[0], ss, se, al)
     return set(slots)
 
 
@@ -517,8 +612,8 @@ def read(data: bytes, max_pixels: int = 150_000_000) -> Frame:
     n = len(data)
     pos = 2
     qts: dict[int, np.ndarray] = {}
-    dct: dict[int, list[int]] = {}
-    act: dict[int, list[int]] = {}
+    dct: dict[int, _Huffman] = {}
+    act: dict[int, _Huffman] = {}
     ri = 0
     frame: Frame | None = None
     planes: list[array] = []

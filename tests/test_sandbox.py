@@ -403,3 +403,82 @@ def test_threads_share_the_pool(fx):
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         got = list(pool.map(lambda _i: strip_image(data).data, range(8)))
     assert all(g == want for g in got)
+
+
+# -- starting zygotes ahead (sandbox.prestart) -------------------------------------------------------------------
+
+
+def _counting_pool(monkeypatch) -> tuple[sandbox._Pool, list]:
+    pool = sandbox._Pool()
+    monkeypatch.setattr(sandbox, "_POOL", pool)
+    started: list = []
+    real = sandbox._Process
+
+    class Counting(real):
+        def __init__(self):
+            started.append(1)
+            super().__init__()
+
+    monkeypatch.setattr(sandbox, "_Process", Counting)
+    return pool, started
+
+
+def _settled(pool: sandbox._Pool) -> None:
+    deadline = time.monotonic() + 120
+    while pool.starting and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="one-shot processes start a spare for every job")
+def test_a_zygote_started_ahead_serves_the_first_job(fx, monkeypatch):
+    pool, started = _counting_pool(monkeypatch)
+    try:
+        sandbox.prestart(2)
+        assert pool.starting + len(pool.idle) == 2  # counted at once, so the job below waits for them
+        assert strip_image(fx["png_everything.png"]).data
+        _settled(pool)
+        assert len(started) == 2  # the job took one of them rather than starting a third
+        sandbox.prestart(2)
+        _settled(pool)
+        assert len(started) == 2  # enough are idle already
+    finally:
+        _settled(pool)
+        pool.close()
+
+
+def test_prestart_does_nothing_with_the_sandbox_off(monkeypatch):
+    pool, started = _counting_pool(monkeypatch)
+    monkeypatch.setattr(sandbox, "_DEFAULT", False)
+    sandbox.prestart(2)
+    assert not pool.starting and not pool.idle and not started
+
+
+def test_a_zygote_that_cannot_start_ahead_leaves_no_job_waiting(fx, monkeypatch):
+    pool = sandbox._Pool()
+    monkeypatch.setattr(sandbox, "_POOL", pool)
+    monkeypatch.setattr(sys, "executable", "")
+    sandbox.prestart(1)
+    _settled(pool)
+    assert not pool.starting and not pool.idle
+    with pytest.raises(sandbox.SandboxError, match="--no-sandbox"):
+        strip_image(fx["png_everything.png"])
+
+
+def test_the_command_line_starts_a_zygote_ahead_only_for_work_in_this_process(tmp_path, fx, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(sandbox, "prestart", lambda count=1: calls.append(count))
+    src = tmp_path / "a.png"
+    src.write_bytes(fx["png_everything.png"])
+    assert cli.main([str(src), "--dry-run", "--quiet"]) == 0
+    assert calls == [1]
+    args = cli.build_parser().parse_args(["x"])
+    for paths, jobs, expected in (
+        (["x"], None, True),
+        (["a", "b", "c"], None, True),  # fewer than AUTO_PARALLEL_MIN: in this process
+        (["a", "b", "c", "d"], None, False),  # workers, unless memory is short: not certain
+        (["a", "b", "c", "d"], 1, True),
+        (["a", "b"], 2, False),
+        (["-"], None, True),
+    ):
+        args.paths, args.jobs = paths, jobs
+        assert cli._in_process(args, paths) is expected, (paths, jobs)

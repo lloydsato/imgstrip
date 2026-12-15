@@ -2,6 +2,7 @@
 
 import io
 import subprocess
+import zlib
 
 import numpy as np
 import pytest
@@ -199,3 +200,47 @@ def test_multipage_8bit_and_single_16bit_tiff_unchanged():
     single = strip_image(_multipage_tiff([gradient]), Options())
     assert single.pixels_exact
     assert np.array_equal(np.asarray(Image.open(io.BytesIO(single.data))), gradient)
+
+
+def _idat_stream(png: bytes) -> bytes:
+    """The decompressed IDAT data of a PNG: a filter type and the filtered bytes for each row."""
+    pos, idat = 8, b""
+    while pos < len(png):
+        n = int.from_bytes(png[pos : pos + 4], "big")
+        if png[pos + 4 : pos + 8] == b"IDAT":
+            idat += png[pos + 8 : pos + 8 + n]
+        pos += 12 + n
+    return zlib.decompress(idat)
+
+
+@pytest.mark.parametrize("strategy", ["adaptive", "none", "sub", "up", "avg", "paeth"])
+@pytest.mark.parametrize(
+    "shape,depth,ctype",
+    [((40, 70000), 8, 0), ((45, 9000, 4), 8, 6), ((30, 6000, 3), 16, 2), ((7, 5), 8, 0), ((50, 20000), 2, 3)],
+)
+def test_one_filtering_for_several_zlib_strategies(shape, depth, ctype, strategy):
+    """The rows are filtered in blocks, and the blocks in parts, as if all at once; each zlib strategy's file is the one
+    ``encode_png`` writes with it."""
+    hi = 1 << depth if depth < 16 else 65536
+    arr = RNG.integers(0, hi, shape).astype(np.uint16 if depth == 16 else np.uint8)
+    arr[: shape[0] // 3] //= 5  # rows the filters treat differently
+    palette = bytes(range(12)) if ctype == 3 else None
+    zstrategies = (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED, zlib.Z_RLE)
+    files = codecs.encode_png_each(arr, depth, ctype, palette, None, None, strategy, 6, zstrategies)
+    assert files == [codecs.encode_png(arr, depth, ctype, palette, None, None, strategy, 6, z) for z in zstrategies]
+    rows = codecs.pack_rows(arr, depth)
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    ftypes, filtered = codecs._filter_rows(rows, np.zeros(rows.shape[1], np.uint8), max(1, depth * channels // 8), strategy)
+    whole = np.concatenate([ftypes[:, None], filtered], axis=1).tobytes()
+    for png in files:
+        assert _idat_stream(png) == whole
+        assert inspect_bytes(png).clean
+
+
+def test_scanlines_are_not_copied_when_the_array_holds_them():
+    eight = RNG.integers(0, 256, (4, 5, 3), dtype=np.uint8)
+    sixteen = RNG.integers(0, 65536, (4, 5, 3), dtype=np.uint16).astype(">u2")
+    assert np.shares_memory(codecs.pack_rows(eight, 8), eight)
+    assert np.shares_memory(codecs.pack_rows(sixteen, 16), sixteen)
+    native = sixteen.astype(np.uint16)  # little-endian on most machines: swapped into a new array
+    assert np.array_equal(codecs.pack_rows(native, 16), codecs.pack_rows(sixteen, 16))

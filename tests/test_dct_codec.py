@@ -203,3 +203,54 @@ def test_bit_flips_and_truncations_fail_cleanly():
                 dct.write(frame)
             except JpegError:
                 pass
+
+
+def _plain_reading(lut, ac):
+    """What the decoders' combined table must say for each 16-bit window, worked out from the plain look-up table
+    (code length and symbol) and the bits that follow the code in the window."""
+    e = np.array(lut, dtype=np.int64)
+    length, sym = e >> 8, e & 0xFF
+    size = sym & 15 if ac else sym
+    run = sym >> 4 if ac else np.zeros_like(sym)
+    fits = (length > 0) & (length + size <= 16)
+    raw = (np.arange(65536) >> np.where(fits, 16 - length - size, 0)) & ((1 << size) - 1)
+    value = np.where(raw >= (1 << np.maximum(size - 1, 0)), raw, raw - ((1 << size) - 1))
+    out = []
+    for n, s, r, sy, f, v in zip(*(a.tolist() for a in (length, size, run, sym, fits, value)), strict=True):
+        if not n:
+            out.append(None)
+        elif not s:
+            out.append((n, (16 if r == 15 else r) if ac else 0, 0))
+        elif f:
+            out.append((n + s, r + 1 if ac else 0, v))
+        else:
+            out.append((n, sy if ac else s, None))
+    return out
+
+
+def test_combined_huffman_table_reads_what_the_plain_one_does():
+    """The sequential and first-pass decoders look a code and its value bits up at once; for every possible window
+    that must give the code length, run and value the plain table and the following bits give."""
+    rng = np.random.default_rng(5)
+    for trial in range(24):
+        ac = bool(trial % 2)
+        counts, room, total = [], 1, 0
+        for _length in range(16):
+            room *= 2
+            n = int(rng.integers(0, min(room, 256 - total, 24) + 1))
+            counts.append(n)
+            room -= n
+            total += n
+        symbols = rng.integers(0, 256 if ac else 16, total).tolist()
+        assert dct._build_fast(counts, symbols, ac) == _plain_reading(dct._build_lut(counts, symbols), ac)
+
+
+def test_combined_huffman_table_refuses_what_the_plain_one_does():
+    for counts, symbols, why in (
+        ([3] + [0] * 15, [0, 1, 2], "oversubscribed"),
+        ([1] + [0] * 15, [0, 1], "malformed"),
+        ([0] * 15 + [255], list(range(255)) + [0], "malformed"),
+    ):
+        for build in (dct._build_lut, lambda c, s: dct._build_fast(c, s, True)):
+            with pytest.raises(JpegError, match=why):
+                build(counts, symbols)

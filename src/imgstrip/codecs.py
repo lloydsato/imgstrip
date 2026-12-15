@@ -209,12 +209,13 @@ def _filter_rows(rows: np.ndarray, prev: np.ndarray, bpp: int, strategy: str) ->
 
 
 def pack_rows(arr: np.ndarray, bit_depth: int) -> np.ndarray:
-    """Turn a (H, W[, C]) array into big-endian PNG scanline bytes (H, rowbytes)."""
+    """Turn a (H, W[, C]) array into big-endian PNG scanline bytes (H, rowbytes); a view of ``arr`` where it already
+    holds them (8-bit samples, or 16-bit big-endian ones)."""
     h = arr.shape[0]
     if bit_depth == 16:
-        return arr.astype(">u2").reshape(h, -1).view(np.uint8)
+        return arr.astype(">u2", copy=False).reshape(h, -1).view(np.uint8)
     if bit_depth == 8:
-        return arr.astype(np.uint8).reshape(h, -1)
+        return arr.astype(np.uint8, copy=False).reshape(h, -1)
     flat = arr.reshape(h, -1).astype(np.uint8)
     per_byte = 8 // bit_depth
     pad = (-flat.shape[1]) % per_byte
@@ -239,34 +240,64 @@ def encode_png(
     zstrategy: int = zlib.Z_DEFAULT_STRATEGY,
 ) -> bytes:
     """Encode an image array as a minimal PNG (IHDR, [iCCP], [PLTE], [tRNS], IDAT, IEND)."""
+    return encode_png_each(arr, bit_depth, color_type, palette, trns, icc, strategy, level, (zstrategy,))[0]
+
+
+def encode_png_each(
+    arr: np.ndarray,
+    bit_depth: int,
+    color_type: int,
+    palette: bytes | None = None,
+    trns: bytes | None = None,
+    icc: bytes | None = None,
+    strategy: str = "adaptive",
+    level: int = 9,
+    zstrategies: tuple[int, ...] = (zlib.Z_DEFAULT_STRATEGY,),
+) -> list[bytes]:
+    """``encode_png`` with each of ``zstrategies``, in that order: the scanlines are filtered once and every block goes
+    to each compressor, so each file is the one ``encode_png`` writes with that zlib strategy."""
     h, w = arr.shape[:2]
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
     bpp = max(1, bit_depth * channels // 8)
     rows = pack_rows(arr, bit_depth)
-    comp = zlib.compressobj(level, zlib.DEFLATED, 15, 9, zstrategy)
-    idat = bytearray()
+    comps = [zlib.compressobj(level, zlib.DEFLATED, 15, 9, zs) for zs in zstrategies]
+    idats = [bytearray() for _ in zstrategies]
     prev = np.zeros(rows.shape[1], np.uint8)
     block = max(1, (1 << 21) // max(1, rows.shape[1]))
+    # Rows are filtered a quarter block at a time: the filters' working arrays are many times the rows' size, and
+    # --optimize runs several encoders at once.  Each row's filter depends only on it and the row above.
+    part = max(1, block // 4)
     for top in range(0, h, block):
         chunk_rows = rows[top : top + block]
-        ftypes, filtered = _filter_rows(chunk_rows, prev, bpp, strategy)
-        prev = chunk_rows[-1]
-        payload = np.concatenate([ftypes[:, None], filtered], axis=1)
-        idat += comp.compress(payload.tobytes())
-    idat += comp.flush()
-    out = bytearray(_PNG_SIG)
-    out += _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0))
+        payload = np.empty((len(chunk_rows), rows.shape[1] + 1), np.uint8)
+        for start in range(0, len(chunk_rows), part):
+            these = chunk_rows[start : start + part]
+            payload[start : start + len(these), 0], payload[start : start + len(these), 1:] = _filter_rows(
+                these, prev, bpp, strategy
+            )
+            prev = these[-1]
+        payload = payload.tobytes()
+        for comp, idat in zip(comps, idats, strict=True):
+            idat.extend(comp.compress(payload))
+    head = bytearray(_PNG_SIG)
+    head += _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0))
     if icc is not None:
-        out += _chunk(b"iCCP", b"icc\x00\x00" + zlib.compress(icc, 9))
+        head += _chunk(b"iCCP", b"icc\x00\x00" + zlib.compress(icc, 9))
     if palette is not None:
-        out += _chunk(b"PLTE", palette)
+        head += _chunk(b"PLTE", palette)
     if trns:
-        out += _chunk(b"tRNS", trns)
+        head += _chunk(b"tRNS", trns)
+    files = []
     step = 1 << 20
-    for i in range(0, max(1, len(idat)), step):
-        out += _chunk(b"IDAT", bytes(idat[i : i + step]))
-    out += _chunk(b"IEND", b"")
-    return bytes(out)
+    for comp, idat in zip(comps, idats, strict=True):
+        idat.extend(comp.flush())
+        with memoryview(idat) as view:
+            parts = [head, *(_chunk(b"IDAT", view[i : i + step]) for i in range(0, max(1, len(idat)), step))]
+        idat.clear()  # before the file is joined: a large one would otherwise be held three times over
+        parts.append(_chunk(b"IEND", b""))
+        files.append(b"".join(parts))
+        del parts
+    return files
 
 
 # --------------------------------------------------------------------------

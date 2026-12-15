@@ -3,6 +3,32 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## [Unreleased]
+
+Faster, with nothing about what is checked changed: the picture is still rebuilt from its pixels, decoded in the
+sandbox, and every output must pass both stages of verification. Cleaned files are byte-identical to 2.0.9 in every
+mode (`--scrub-dct` is random, as before).
+
+### Changed
+
+- **imgstrip's JPEG coefficient reader is about twice as fast** on large pictures (12 MP: 1.8 s instead of 3.6–4.1 s).
+  One 16-bit table lookup now resolves a Huffman code together with the value bits that follow it, and the scan is read
+  32 bits at a time. It is what `--jpeg-lossless`, `--jpeg-canonical`, `--scrub-dct` and `--independent-jpeg-check`
+  read the input and the output with. A differential run against the previous reader on 2,747 inputs (the fixtures
+  and 40 corruptions of each) read the same coefficients and stopped with the same error on every one.
+- **The structural walk of a PNG, TIFF or GIF output runs beside Pillow's decode of it**, for pictures of a megapixel
+  or more. Both must still pass; the error and the decoder warnings reported are the ones the two give one after the
+  other. Verifying a 12 MP picture takes 0.76 s instead of 0.97 s as PNG, 0.23 s instead of 0.45 s as TIFF and 3.9 s
+  instead of 4.8 s as GIF. The independent readers (refdecode, the coefficient reader) still run on their own, after
+  Pillow's decode is released, so the peak memory of `docs/REFERENCE.md` is unchanged.
+- **`--optimize` is about twice as fast.** Each filter strategy is computed once and compressed with both zlib
+  strategies, and when files are cleaned one at a time the four strategies are tried side by side (a batch's workers,
+  which already keep every core busy, try them one after another). A 12 MP picture takes 29 s instead of 66 s
+  (16-bit: 37 s instead of 84 s); its peak memory is 387 MB instead of 429 MB (16-bit: 499 MB instead of 450 MB).
+- **The decoder sandbox starts before the first file needs it**: the web app starts two at launch, and the command
+  line one while it sets up (loading a signing or record key, asking for its passphrase) when it cleans files in its
+  own process. A sandbox takes 0.2–0.3 s to start; the first files now wait less for it, or not at all.
+
 ## [2.0.9]
 
 Fixes the CI failure that remained after 2.0.8. The runner's ImageMagick (7.1) cannot decode any HEIC file, because its
