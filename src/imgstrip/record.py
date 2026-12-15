@@ -413,7 +413,7 @@ class Verdict:
             "ok": self.ok,
             "key_id": self.key_id,
             "problems": list(self.problems),
-            "created": body.get("created"),
+            "created": display_text(body["created"]) if isinstance(body.get("created"), str) else None,
             "case": display_text(body.get("case")),
             "operator": display_text(body.get("operator")),
             "input": _shown(body.get("input")),

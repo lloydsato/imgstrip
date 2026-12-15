@@ -19,6 +19,11 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 from . import __version__, sandbox, stego
 from .core import (
     DEFAULT_MAX_PIXELS,
@@ -33,7 +38,6 @@ from .core import (
     strip_image,
 )
 from .fileio import replace_atomic, write_new
-from .inspect import inspect_bytes
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FOUND = 0, 1, 2, 3
 STDIO = "-"
@@ -129,6 +133,10 @@ class Task:
     source: str  # path or "-"
     root: Path | None  # directory the file was discovered in (for mirroring)
     from_walk: bool = False
+    # (st_dev, st_ino) of the file and of its folder when -r found them: a walked entry that is later swapped for a
+    # link, a pipe or another file or folder no longer matches, and is refused instead of followed.
+    ident: tuple[int, int] | None = None
+    dir_ident: tuple[int, int] | None = None
 
 
 @dataclass
@@ -502,17 +510,25 @@ def discover(paths: list[str], recursive: bool, suffix: str, problems: list[Outc
             for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
                 # Skip hidden directories (.git, .thumbnails, ...) and keep a stable order.
                 dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                try:
+                    dir_ident = _ident(os.stat(dirpath))
+                except OSError:
+                    continue
                 for name in sorted(filenames):
                     full = Path(dirpath) / name
-                    if full.is_symlink() or not full.is_file():
+                    try:
+                        st = os.lstat(full)
+                    except OSError:
                         continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue  # a link, a pipe, a device: never followed or opened
                     stem = Path(name).stem
                     if suffix and stem.endswith(suffix):
                         continue  # our own output from an earlier run
                     key = os.path.realpath(full)
                     if key not in seen:
                         seen.add(key)
-                        tasks.append(Task(str(full), path, from_walk=True))
+                        tasks.append(Task(str(full), path, from_walk=True, ident=_ident(st), dir_ident=dir_ident))
         elif path.exists():
             if not path.is_file():
                 fail(raw, "not a regular file")
@@ -536,6 +552,85 @@ def _why_missing(raw: str) -> str:
         if os.path.islink(raw):
             return "symbolic link to a file that does not exist"
     return "no such file or directory"
+
+
+def _ident(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+# Walked files are opened by walking down from the folder the user named, one name at a time, relative to the folder
+# opened before it and never through a symbolic link.  Without this, a name that -r found could be swapped for a link
+# (to a file or a folder elsewhere) between the walk and the read or the write, and imgstrip would follow it.
+_PINNED = (
+    hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+)
+_CHANGED = "changed since the folder was searched (a link, a pipe or another file took its place); skipped"
+
+
+def _changed() -> OSError:
+    return OSError(errno.ESTALE, _CHANGED)
+
+
+def _open_walked_dir(task: Task) -> int:
+    """A descriptor of the folder a walked file is in, reached from ``task.root`` without following any link, and
+    still the folder that the walk saw."""
+    rel = Path(task.source).relative_to(task.root)
+    fd = os.open(task.root, os.O_RDONLY | os.O_DIRECTORY)  # the folder the user named: theirs to point anywhere
+    try:
+        for part in rel.parts[:-1]:
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                    raise _changed() from None
+                raise
+            os.close(fd)
+            fd = nfd
+        if task.dir_ident is not None and _ident(os.fstat(fd)) != task.dir_ident:
+            raise _changed()
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _walked(task: Task) -> bool:
+    return _PINNED and task.from_walk and task.root is not None and task.source != STDIO
+
+
+def _open_input(task: Task) -> int:
+    """Open an input file for reading: never waiting on a pipe, and, for a walked file, never through a link and only
+    if it is still the file that the walk found."""
+    # O_NONBLOCK: opening a named pipe must not wait for a writer that never comes (it does nothing to a file).
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not _walked(task):
+        return os.open(task.source, flags)
+    dfd = _open_walked_dir(task)
+    try:
+        try:
+            fd = os.open(Path(task.source).name, flags | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOENT):
+                raise _changed() from None
+            raise
+    finally:
+        os.close(dfd)
+    if task.ident is not None and _ident(os.fstat(fd)) != task.ident:
+        os.close(fd)
+        raise _changed()
+    return fd
+
+
+def _fd_path(fd: int) -> str | None:
+    """The path of an open folder, or None where the system cannot say."""
+    try:
+        if sys.platform.startswith("linux"):
+            return os.readlink(f"/proc/self/fd/{fd}")
+        if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+            return fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0].decode(errors="surrogateescape")
+    except OSError:
+        return None
+    return None
 
 
 def output_extension(source: str, fmt: str) -> str:
@@ -563,7 +658,9 @@ def plan_destination(task: Task, fmt: str, args, single: bool, input_format: str
         return STDIO
     ext = output_extension(task.source, fmt)
     if args.in_place:
-        src = Path(os.path.realpath(task.source))
+        # A path the user named is resolved (REFERENCE.md: -i follows a link you give it); a file that -r found is not
+        # a link, and is never resolved: its name may have been swapped for one since (_write_outcome pins it).
+        src = Path(os.path.abspath(task.source) if _walked(task) else os.path.realpath(task.source))
         same_format = input_format == fmt
         if not same_format and Path(task.source).suffix.lower() not in EXTENSIONS.get(fmt, ()):
             raise StripError(f"cannot replace in place: output would be {fmt}; use --output")
@@ -657,23 +754,36 @@ def _available_memory() -> int | None:
         return None
 
 
+def _header_size(head: bytes) -> tuple[int, int] | None:
+    """The picture size that a file's head declares, read in the decoder sandbox (unless it is switched off) like any
+    other parse of a file somebody else made: this runs before a file reaches the sandbox otherwise, in the process
+    that drives the batch.  None when it cannot be read."""
+    try:
+        return inspect_isolated(head).info.get("size")
+    except (StripError, MemoryError):
+        return None
+
+
 def _peak_estimate(tasks: list, max_pixels: int) -> int | None:
     """The memory the batch's largest picture may need at its peak, from the headers of its largest files (read by
     imgstrip's pure-Python inspector, never a decoder); None when no file can be looked at."""
     sized = []
-    for task in tasks:
+    for index, task in enumerate(tasks):
         try:
-            sized.append((os.stat(task.source).st_size, task.source))
+            sized.append((os.stat(task.source).st_size, index))
         except OSError:
             continue
     peak = None
-    for size, source in sorted(sized, reverse=True)[:_LARGEST]:
+    for size, index in sorted(sized, reverse=True)[:_LARGEST]:
+        # The same opening rules as _read: no waiting on a pipe, no link followed for a walked file, regular files only.
         try:
-            with open(source, "rb") as fh:
+            with os.fdopen(_open_input(tasks[index]), "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    continue
                 head = fh.read(_HEADER)
         except OSError:
             continue
-        dims = inspect_bytes(head).info.get("size")
+        dims = _header_size(head)
         pixels = dims[0] * dims[1] if dims else max(size * 4, 1_000_000)  # unknown: a generous guess from the size
         wide = head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) > 24 and head[24] == 16
         per_pixel = PEAK_BYTES_PER_PIXEL_16BIT if wide or head[:4] in (b"II*\x00", b"MM\x00*") else PEAK_BYTES_PER_PIXEL
@@ -685,14 +795,14 @@ def _peak_estimate(tasks: list, max_pixels: int) -> int | None:
 _MAX_BYTES = 1 << 30  # --max-bytes: the largest input file read
 
 
-def _read(source: str) -> bytes:
+def _read(source: str, task: Task | None = None) -> bytes:
     """An input file's bytes: a regular file (not a device, a pipe or a directory) or standard input, no larger than
-    ``--max-bytes``; and, with ``--accept``, of a format that is accepted."""
+    ``--max-bytes``; and, with ``--accept``, of a format that is accepted.  ``task`` (when ``source`` is its file)
+    makes a file that -r found open only if it is still the file the walk saw (``_open_input``)."""
     if source == STDIO:
         data = sys.stdin.buffer.read(_MAX_BYTES + 1)
     else:
-        # O_NONBLOCK: opening a named pipe must not wait for a writer that never comes (it does nothing to a file).
-        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_input(task if task is not None and task.source == source else Task(source, None))
         with os.fdopen(fd, "rb") as fh:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode):
@@ -727,7 +837,7 @@ def pixel_scan(data: bytes):
 
 def check_one(task: Task, deep: bool) -> Outcome:
     try:
-        data = _read(task.source)
+        data = _read(task.source, task)
     except OSError as exc:
         return Outcome(task, "failed", message=exc.strerror or str(exc))
     if not data:
@@ -769,7 +879,7 @@ def check_one(task: Task, deep: bool) -> Outcome:
 
 def strip_one(task: Task, options: Options, args, single: bool) -> Outcome:
     try:
-        data = _read(task.source)
+        data = _read(task.source, task)
     except OSError as exc:
         return Outcome(task, "failed", message=exc.strerror or str(exc))
     if task.source != STDIO and Path(task.source).suffix.lower() in RAW_EXTENSIONS:
@@ -847,25 +957,59 @@ def _write_outcome(outcome: Outcome, args, planned: set[str]) -> None:
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
         return
-    key = os.path.realpath(dest)
+    pin = None
+    if _walked(task) and not args.output:  # the output goes beside a file that -r found, or replaces it
+        try:
+            pin = _pin_walked_dir(task)
+        except OSError as exc:
+            outcome.status, outcome.message = "failed", exc.strerror or str(exc)
+            return
+    try:
+        _write_file(outcome, args, planned, data, pin[1] if pin else None)
+    finally:
+        if pin:
+            os.close(pin[0])
+
+
+def _pin_walked_dir(task: Task) -> tuple[int, str]:
+    """Hold open the folder of a walked file (reached without links, still the folder the walk saw) and return a
+    path that keeps leading to it, whatever is done to the names above it meanwhile: on Linux the descriptor's own
+    path under /proc, elsewhere the folder's real path as the system reports it."""
+    fd = _open_walked_dir(task)
+    actual = _fd_path(fd)
+    if sys.platform.startswith("linux") and actual:
+        return fd, f"/proc/self/fd/{fd}"
+    return fd, actual or os.path.dirname(os.path.abspath(task.source))
+
+
+def _write_file(outcome: Outcome, args, planned: set[str], data: bytes, base: str | None) -> None:
+    """Write a cleaned file.  ``base``: the pinned folder of a walked file, through which every name is resolved."""
+    dest = outcome.destination
+    task = outcome.task
+    fs_dest = os.path.join(base, os.path.basename(dest)) if base else dest
+    fs_source = os.path.join(base, os.path.basename(task.source)) if base else task.source
+    key = os.path.realpath(fs_dest)
     if key in planned:
         outcome.status, outcome.message = "failed", f"another input already maps to {dest}"
         return
     planned.add(key)
-    source_real = os.path.realpath(task.source) if task.source != STDIO else None
+    source_real = os.path.realpath(fs_source) if task.source != STDIO else None
     mode = None
     if args.in_place:
-        st = os.stat(task.source)
+        st = os.lstat(fs_source) if base else os.stat(task.source)
+        if base and (not stat.S_ISREG(st.st_mode) or (task.ident is not None and _ident(st) != task.ident)):
+            outcome.status, outcome.message = "failed", _CHANGED
+            return
         mode = stat.S_IMODE(st.st_mode)
         if st.st_nlink > 1:
             outcome.payload["warnings"].append(
                 f"{st.st_nlink - 1} other hard link(s) still point to the original, uncleaned data"
             )
     else:
-        if source_real is not None and os.path.exists(dest) and os.path.samefile(dest, task.source):
+        if source_real is not None and os.path.exists(fs_dest) and os.path.samefile(fs_dest, fs_source):
             outcome.status, outcome.message = "failed", "output would overwrite the input (use --in-place)"
             return
-        if os.path.lexists(dest) and not args.force:
+        if os.path.lexists(fs_dest) and not args.force:
             outcome.status, outcome.message = "failed", f"{dest} already exists (use --force)"
             return
     if args.dry_run:
@@ -874,15 +1018,18 @@ def _write_outcome(outcome: Outcome, args, planned: set[str]) -> None:
         # A new file never replaces anything, even one that appears while this file is being written; --force and
         # --in-place replace the destination with one rename.  Neither ever writes into an existing file.
         if args.in_place and args.backup_suffix:
-            backup = dest + args.backup_suffix
-            os.link(dest, backup)  # the original's data lives on under this name; it is not copied, so not changed
+            backup = fs_dest + args.backup_suffix
+            # The original's data lives on under this name; it is not copied, so not changed.  A walked file is linked
+            # as the entry itself, never through a link that took its place.
+            os.link(fs_dest, backup, **({"follow_symlinks": False} if base else {}))
         if args.in_place or args.force:
-            replace_atomic(dest, data, mode, like=dest if args.in_place else None, verify=True)
+            replace_atomic(fs_dest, data, mode, like=fs_dest if args.in_place else None, verify=True)
         else:
-            write_new(dest, data, mode)
+            write_new(fs_dest, data, mode)
     except FileExistsError as exc:
         if args.in_place and args.backup_suffix and exc.filename and exc.filename.endswith(args.backup_suffix):
-            outcome.status, outcome.message = "failed", f"{exc.filename} already exists; nothing was replaced"
+            backup_name = dest + args.backup_suffix
+            outcome.status, outcome.message = "failed", f"{backup_name} already exists; nothing was replaced"
         else:
             outcome.status, outcome.message = "failed", f"{dest} already exists (use --force)"
     except OSError as exc:
@@ -1119,7 +1266,7 @@ def verify_one(task: Task, args, anchors: bytes | None) -> Outcome:
     from . import credentials
 
     try:
-        data = _read(task.source)
+        data = _read(task.source, task)
     except OSError as exc:
         return Outcome(task, "failed", message=exc.strerror or str(exc))
     if not data:

@@ -1396,6 +1396,10 @@ class _Tiff:
         # about as long as the file; a few thousand tags that all point at most of it would need thousands of times its
         # size in memory.  Values that share their bytes are rare, hence the factor.
         self.value_budget = 8 * len(d) + (1 << 20)
+        # The same for the directories themselves: each entry takes 12 bytes (BigTIFF 20) of its own in a well-made
+        # file, so the entries of all its directories number about a twelfth of its size.  Directories that overlap
+        # (thousands of sub-IFD pointers a few bytes apart) would make the parse read each byte thousands of times.
+        self.entry_budget = len(d) // 3 + 65536
 
     def cover(self, start: int, length: int) -> None:
         if start < 0 or length < 0 or start + length > len(self.d):
@@ -1424,8 +1428,13 @@ class _Tiff:
         e, d = self.e, self.d
         count, hsize, esize, nsize = self._directory(off)
         self.cover(off, hsize + esize * count + nsize)
+        self.entry_budget -= count
+        if self.entry_budget < 0:
+            raise _Malformed("image directories overlap far beyond the size of the file")
         entries = []
         for i in range(count):
+            if not i & 63:
+                _tick()
             base = off + hsize + esize * i
             if self.big:
                 tag, typ, cnt = struct.unpack_from(e + "HHQ", d, base)
@@ -1505,13 +1514,18 @@ def _tiff_ifd(t: _Tiff, entries, r: Report, page: int, seen: set[int], sub: str 
             offsets, counts = t.values(*tags[off_tag]), t.values(*tags[cnt_tag])
             if len(offsets) != len(counts):
                 r.add(STRUCTURE, "Strip/tile offset and byte-count tables disagree")
+            # Compression is read once: a Compression tag with a huge count, unpacked again for every strip, would
+            # make the work strips x count.
+            deflated = 259 in tags and (t.values(*tags[259]) or [0])[0] in (8, 32946)
             for o, n in zip(offsets, counts, strict=False):  # mismatch reported above
+                _tick()
                 t.cover(o, n)
-                if 259 in tags and t.values(*tags[259])[0] in (8, 32946):
+                if deflated:
                     _tiff_deflate_strip(t.d[o : o + n], r)
     for tag, (typ, cnt, raw) in tags.items():
         if tag in _TIFF_SUBIFD_TAGS:
             for ptr in t.values(typ, cnt, raw) if typ in (4, 13, 16, 18) else []:
+                _tick()
                 if ptr == 0 or ptr in seen:
                     continue
                 seen.add(ptr)
@@ -1941,10 +1955,16 @@ def _heif_meta(d: bytes, start: int, end: int, r: Report, ctx: dict) -> None:
             version = d[s]
             fmt = ">H" if version == 0 else ">I"
             step = 2 if version == 0 else 4
-            for rtyp, rs, _end in _boxes(d, s + 4, e):
+            for rtyp, rs, rend in _boxes(d, s + 4, e):
+                if rs + step + 2 > rend:
+                    raise _Malformed("truncated item reference")
                 (src,) = struct.unpack_from(fmt, d, rs)
                 (count,) = struct.unpack_from(">H", d, rs + step)
-                dsts = [struct.unpack_from(fmt, d, rs + step + 2 + step * i)[0] for i in range(count)]
+                # The references must lie inside their own box: a count read from the file, unchecked, would make a
+                # 12-byte box build a list of 65,535 ids out of the bytes that follow it.
+                if rs + step + 2 + step * count > rend:
+                    raise _Malformed("item reference overruns its box")
+                dsts = list(struct.unpack_from(fmt[0] + fmt[1] * count, d, rs + step + 2))
                 ctx["refs"].append((rtyp, src, dsts))
         elif typ == b"iprp":
             for ptyp, ps, pe in _boxes(d, s, e):
@@ -1952,18 +1972,27 @@ def _heif_meta(d: bytes, start: int, end: int, r: Report, ctx: dict) -> None:
                     for prop, qs, qe in _boxes(d, ps, pe):
                         ctx["props"].append((prop, qs, qe))
                 elif ptyp == b"ipma":
+                    if ps + 8 > pe:
+                        raise _Malformed("truncated item property association")
                     version, flags = d[ps], int.from_bytes(d[ps + 1 : ps + 4], "big")
                     (count,) = struct.unpack_from(">I", d, ps + 4)
                     pos = ps + 8
+                    id_size = 2 if version < 1 else 4
+                    entry_size = 2 if flags & 1 else 1
+                    # Every entry takes at least id_size + 1 bytes of this box: a count read from the file that does
+                    # not fit is refused before the loop, which otherwise walks on through the rest of the file.
+                    if count * (id_size + 1) > pe - pos:
+                        raise _Malformed("item property associations overrun their box")
                     for _ in range(count):
-                        if version < 1:
-                            (item_id,) = struct.unpack_from(">H", d, pos)
-                            pos += 2
-                        else:
-                            (item_id,) = struct.unpack_from(">I", d, pos)
-                            pos += 4
+                        _tick()
+                        if pos + id_size + 1 > pe:
+                            raise _Malformed("item property associations overrun their box")
+                        (item_id,) = struct.unpack_from(">H" if id_size == 2 else ">I", d, pos)
+                        pos += id_size
                         n = d[pos]
                         pos += 1
+                        if pos + n * entry_size > pe:
+                            raise _Malformed("item property associations overrun their box")
                         assoc = []
                         for _ in range(n):
                             if flags & 1:
@@ -2037,16 +2066,26 @@ def _heif_items(d: bytes, r: Report, ctx: dict) -> None:
     if primary is None or primary not in items:
         raise _Malformed("no primary item")
     # Items that legitimately make up the primary picture: grid tiles + alpha.
+    # The references are indexed once, so that every lookup below is one step instead of a pass over all of them: a
+    # chain of dimg references listed in reverse would otherwise take one pass per link (quadratic).
+    dimg: dict[int, list[int]] = {}
+    thumbnail_srcs: set[int] = set()
+    dimg_srcs: set[int] = set()
+    for rtyp, src, dsts in ctx["refs"]:
+        _tick()
+        if rtyp == b"dimg":
+            dimg.setdefault(src, []).extend(dsts)
+            dimg_srcs.add(src)
+        elif rtyp == b"thmb":
+            thumbnail_srcs.add(src)
     legit = {primary}
-    changed = True
-    while changed:
-        changed = False
-        for rtyp, src, dsts in ctx["refs"]:
-            if rtyp == b"dimg" and src in legit:
-                for dst in dsts:
-                    if dst not in legit:
-                        legit.add(dst)
-                        changed = True
+    todo = [primary]
+    while todo:
+        _tick()
+        for dst in dimg.pop(todo.pop(), ()):
+            if dst not in legit:
+                legit.add(dst)
+                todo.append(dst)
     aux_types: dict[int, bytes] = {}
     for item_id, plist in assoc.items():
         for idx in plist:
@@ -2058,6 +2097,7 @@ def _heif_items(d: bytes, r: Report, ctx: dict) -> None:
             legit.add(src)
     reported_props: set[int] = set()
     for item_id, item in items.items():
+        _tick()
         itype = item["type"]
         if itype == b"Exif":
             blob = _heif_item_data(d, ctx, item_id)
@@ -2077,10 +2117,7 @@ def _heif_items(d: bytes, r: Report, ctx: dict) -> None:
             r.add(HIDDEN, "HDR gain-map image")
         elif itype in _IMAGE_ITEM_TYPES:
             if item_id not in legit:
-                kind = "Additional image"
-                for rtyp, src, _dsts in ctx["refs"]:
-                    if src == item_id and rtyp == b"thmb":
-                        kind = "Thumbnail image"
+                kind = "Thumbnail image" if item_id in thumbnail_srcs else "Additional image"
                 if item_id in aux_types:
                     urn = aux_types[item_id]
                     kind = (
@@ -2090,10 +2127,7 @@ def _heif_items(d: bytes, r: Report, ctx: dict) -> None:
                             "HDR gain map" if b"gainmap" in urn.lower() else f"Auxiliary image ({_printable(urn, 50)})"
                         )
                     )
-                if (
-                    not any(src == item_id and rtyp == b"dimg" for rtyp, src, _ in ctx["refs"])
-                    or kind != "Additional image"
-                ):
+                if item_id not in dimg_srcs or kind != "Additional image":
                     r.add(HIDDEN, kind, f"item {item_id}")
         else:
             r.add(HIDDEN, f"Unknown item type '{itype.decode('latin-1')}'", f"item {item_id}")

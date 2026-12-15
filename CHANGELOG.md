@@ -3,6 +3,43 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## [Unreleased]
+
+Fixes from a security audit of 2.1.0: seventeen issues, none of which lets hidden data reach a cleaned file or
+escape the decoder sandbox. Three are of medium severity; each fix has a regression test that fails on 2.1.0.
+
+### Security
+
+- **`-r` no longer follows a name that was swapped after the folder was searched.** A file or a folder that the walk
+  found, replaced by a symbolic link (or a pipe, or another file) before imgstrip read or wrote it, made imgstrip read
+  a file outside the tree and write its cleaned copy where the folder's owner could read it, or, with `-i`, replace a
+  picture outside the tree. Walked files are now opened one name at a time from the folder you named, never through a
+  link, and only while each is still the file or folder that the walk saw; the cleaned copy (and with `-i` the
+  replacement and `--backup-suffix` link) is written through the same pinned folder. A name that changed is skipped
+  with "changed since the folder was searched". A link you name yourself is still followed, as documented.
+- **The memory estimate of a batch no longer waits on a named pipe** swapped in after the walk, and reads the heads of
+  the files in the decoder sandbox like every other parse of a file somebody else made, not in the main process.
+- **The inspector's work is bounded by the size of the file in four more places**, each of which a small crafted file
+  could make take minutes to hours of CPU or gigabytes of memory, past the parse deadline: a TIFF Compression tag
+  with a huge count was unpacked again for every strip; TIFF sub-directories that overlap were each parsed in full
+  (a new budget refuses directories that together hold far more entries than the file has room for); HEIF/AVIF item
+  references and property associations trusted the counts they declare and read past their own box; and a reversed
+  chain of derived-image references took one pass over all references per link. Every loop over such counts now also
+  checks the deadline.
+- **`--jpeg-lossless` no longer copies restart-interval (DRI) segments that a later one overrides before any scan.**
+  Each carried two free bytes through the lossless rebuild. Like the quantisation and Huffman tables, the interval is
+  now written just before a scan that uses it, and only when it changes.
+- **Data after a JPEG's end-of-image marker can no longer make the count of embedded images quadratic** (a chain of
+  comments that each hold a start-of-image pattern was walked again from each one).
+- **Limits**: an animation has at most 10,000 frames (the pixel budget allowed millions of 1×1 frames), and a
+  progressive JPEG read by the coefficient reader at most 100 scans (as libjpeg-turbo recommends).
+- **The 16-bit PGM/PPM reader refuses a header it reads differently from Pillow** (a comment ended by a carriage
+  return), so the decoded picture can never be larger than the size that `--max-pixels` checked.
+- **The independent readers are never found through a relative `PATH` entry** such as `bin`; only `.` was excluded.
+- **The web app shows a processing record's date with invisible characters replaced**, like its other text fields, and
+  **the hash list quotes cells with a semicolon** (the list separator of many locales) and neutralises a formula after
+  leading spaces or control characters.
+
 ## [2.1.0]
 
 Faster, with nothing about what is checked changed: the picture is still rebuilt from its pixels, decoded in the
