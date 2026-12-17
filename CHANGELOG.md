@@ -3,7 +3,12 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
-## Unreleased
+## [2.2.0]
+
+Two of the optional scrubs do more for less: `--scrub-prnu` now takes the camera's sensor fingerprint out of the
+picture instead of only shifting it, and `--scrub-lsb` writes low bits that look like the picture's own. Files
+cleaned without either option are byte-identical to 2.1.1's (`--scrub-dct` and `--scrub-alpha` are random, as
+before), apart from an animation that 2.1.1 refused, which now goes through (see Fixed).
 
 ### Changed
 
