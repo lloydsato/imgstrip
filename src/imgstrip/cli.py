@@ -722,6 +722,12 @@ def _in_process(args, tasks: list) -> bool:
 PEAK_BYTES_PER_PIXEL = 12
 PEAK_BYTES_PER_PIXEL_16BIT = 44
 WORKER_OVERHEAD = 200 << 20
+# --scrub-prnu regrains a strip at a time in a batch worker (core.set_trial_threads(1)).  Measured with
+# scripts/memory_table.py --scrub-prnu, an 8-bit picture then needs about 5 to 7 bytes per pixel, which
+# PEAK_BYTES_PER_PIXEL still covers, plus the strip's working memory whatever the picture's size (about 190 MB for RGB,
+# 240 MB for CMYK); a 16-bit one needs about 62 bytes per pixel plus 90 MB.
+PEAK_BYTES_PER_PIXEL_16BIT_PRNU = 68
+PRNU_STRIP_BYTES = 256 << 20
 _LARGEST = 16  # the batch's largest files (by size) whose headers are read for the estimate
 _HEADER = 1 << 18
 
@@ -765,9 +771,10 @@ def _header_size(head: bytes) -> tuple[int, int] | None:
         return None
 
 
-def _peak_estimate(tasks: list, max_pixels: int) -> int | None:
+def _peak_estimate(tasks: list, max_pixels: int, scrub_prnu: bool = False) -> int | None:
     """The memory the batch's largest picture may need at its peak, from the headers of its largest files (read by
-    imgstrip's pure-Python inspector, never a decoder); None when no file can be looked at."""
+    imgstrip's pure-Python inspector, never a decoder); None when no file can be looked at.  ``scrub_prnu``: cleaned
+    with --scrub-prnu, which needs more."""
     sized = []
     for index, task in enumerate(tasks):
         try:
@@ -787,8 +794,11 @@ def _peak_estimate(tasks: list, max_pixels: int) -> int | None:
         dims = _header_size(head)
         pixels = dims[0] * dims[1] if dims else max(size * 4, 1_000_000)  # unknown: a generous guess from the size
         wide = head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) > 24 and head[24] == 16
-        per_pixel = PEAK_BYTES_PER_PIXEL_16BIT if wide or head[:4] in (b"II*\x00", b"MM\x00*") else PEAK_BYTES_PER_PIXEL
-        need = min(pixels, max_pixels) * per_pixel
+        if wide or head[:4] in (b"II*\x00", b"MM\x00*"):
+            per_pixel = PEAK_BYTES_PER_PIXEL_16BIT_PRNU if scrub_prnu else PEAK_BYTES_PER_PIXEL_16BIT
+        else:
+            per_pixel = PEAK_BYTES_PER_PIXEL
+        need = min(pixels, max_pixels) * per_pixel + (PRNU_STRIP_BYTES if scrub_prnu else 0)
         peak = need if peak is None else max(peak, need)
     return peak
 
@@ -2015,7 +2025,9 @@ def main(argv: list[str] | None = None) -> int:
             counts[outcome.status] += 1
 
     per_job = (
-        _peak_estimate(tasks, options.max_pixels) if args.jobs is None and len(tasks) >= AUTO_PARALLEL_MIN else None
+        _peak_estimate(tasks, options.max_pixels, options.scrub_prnu)
+        if args.jobs is None and len(tasks) >= AUTO_PARALLEL_MIN
+        else None
     )
     jobs = _worker_count(args.jobs, len(tasks), per_job)
     parallel = jobs > 1 and STDIO not in args.paths
