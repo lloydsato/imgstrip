@@ -443,14 +443,15 @@ def _all_pass(steps: list, concurrent: bool, here: int = 0) -> None:
             raise failure
 
 
-# --optimize tries several PNG filter strategies.  zlib and numpy release the interpreter lock while they work, so
-# where files are cleaned one at a time the strategies are tried side by side.  The command line's batch workers
-# already keep a core each busy and try them one after another (set_trial_threads).
+# --optimize tries several PNG filter strategies, and --scrub-prnu regrains a picture in strips.  zlib and numpy
+# release the interpreter lock while they work, so where files are cleaned one at a time the strategies are tried,
+# and the strips regrained, side by side.  The command line's batch workers already keep a core each busy and do
+# them one after another (set_trial_threads).
 _trial_threads = min(4, os.cpu_count() or 1)
 
 
 def set_trial_threads(count: int) -> None:
-    """How many --optimize trials this process may run at once (1: one after another)."""
+    """How many --optimize trials or regrain strips this process may run at once (1: one after another)."""
     global _trial_threads
     _trial_threads = max(1, count)
 
@@ -1491,9 +1492,12 @@ class _Job:
             self.actions.append(f"cleared hidden colour data under {cleared} fully transparent pixels")
 
     def _scrub_prnu(self, frames: list[Frame]) -> None:
-        """Desynchronise the camera's sensor fingerprint with one random smooth warp.
+        """Take the camera's sensor fingerprint out of the fine grain and desynchronise what is left.
 
-        Every frame gets the same warp, so animated files do not flicker.  Palette
+        The grain (the finest detail, where the sensor pattern is) is replaced with fresh noise of the same strength,
+        each pixel's picture being predicted from its neighbours alone so its own share of the pattern cannot stay
+        (``prnu.regrain_image``); then one random smooth warp desynchronises whatever is left.  Every frame gets the
+        same grain and the same warp, so animated files do not flicker.  Palette
         images, colour-keyed images and tiny images cannot carry a usable
         fingerprint (and cannot be resampled without changing their colours), so
         they are left alone and the user is told.
@@ -1516,23 +1520,25 @@ class _Job:
                     "and cannot be resampled without changing their colours"
                 )
                 return
-        warp = prnu.plan(width, height, self._prnu_luma(frames[0]), prnu.new_rng())
+        rng = prnu.new_rng()
+        warp = prnu.plan(width, height, self._prnu_luma(frames[0]), rng)
+        grain = prnu.Grain(width, rng)
         for f in frames:
             if f.array is not None:
-                f.array = prnu.warp_array16(f.array, warp)
+                f.array = prnu.warp_array16(prnu.regrain_array16(f.array, grain, _each), warp)
             elif f.image.mode == "I;16":
-                arr = np.asarray(f.image).astype(np.uint16)[..., None]
+                arr = prnu.regrain_array16(np.asarray(f.image).astype(np.uint16)[..., None], grain, _each)
                 f.image = _from_array(prnu.warp_array16(arr, warp)[..., 0], "I;16")
             else:
-                f.image = prnu.warp_image(f.image, warp)
+                f.image = prnu.warp_image(prnu.regrain_image(f.image, grain, _each), warp)
         # Resampling alpha can round a faint pixel to fully transparent while it keeps colour borrowed from its
         # neighbours; that colour would be hidden under it, so clear it as the first pass does.
         self._scrub_transparent(frames)
         self.exact = False
         self.prnu_applied = True
         self.actions.append(
-            "disrupted the camera sensor fingerprint (PRNU) with a smooth random warp "
-            f"(typically {warp.rms:.1f} px, at most {warp.max_shift:.0f} px)"
+            "disrupted the camera sensor fingerprint (PRNU): replaced the fine grain with fresh grain and applied a "
+            f"smooth random warp (typically {warp.rms:.1f} px, at most {warp.max_shift:.0f} px)"
         )
 
     @staticmethod
