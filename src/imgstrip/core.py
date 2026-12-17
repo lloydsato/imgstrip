@@ -161,7 +161,7 @@ class Options:
     jpeg_lossless: bool = False  # strip JPEGs without re-encoding the DCT data
     icc: str = "convert"  # convert | sanitize | drop
     auto_orient: bool = True  # bake EXIF orientation into the pixels
-    scrub_lsb: bool = False  # randomise least-significant bits (anti-steganography)
+    scrub_lsb: bool = False  # replace least-significant bits with ones worked out from the rest (anti-steganography)
     # Close the transparency (alpha) channel as a hiding place: alpha within ``alpha_tolerance`` levels of fully
     # opaque is set to exactly opaque, alpha within it of fully clear to exactly clear (colour dropped), and the lowest
     # bit of what is left is randomised.  Off by default; independent of scrub_lsb, which leaves alpha 0 and 255 alone.
@@ -707,6 +707,37 @@ def _rows(img: Image.Image, top: int, bottom: int) -> np.ndarray:
     return np.asarray(img.crop((0, top, img.width, bottom)))
 
 
+def _lsb_from_pairs(pairs: np.ndarray, full: int) -> np.ndarray:
+    """A new least-significant bit for every sample of an (H, W, C) picture, from its pair values ``x >> 1`` alone.
+
+    This is what ``Options.scrub_lsb`` writes.  It is given the pairs and nothing else, so it cannot depend on any old
+    low bit, and a message kept in them is gone whatever the bits are made of.  The bits are chosen to look like a
+    picture's own rather than like noise: each sample leans towards the side most of its eight neighbours (same
+    channel) are on, so it becomes the upper member ``2p + 1`` when more of them are in the pair just above, ``p + 1``,
+    and the lower member ``2p`` when more are in the pair just below.  That is the member nearer the mean of the
+    neighbours' pair midpoints, counting only neighbours within one pair, so an edge does not pull on what is beside it.
+    In a flat area the two sides balance, and the tie goes to the member nearer the end of the range (``2p + 1`` in the
+    upper half, ``2p`` in the lower), which keeps pure white and pure black exact and a flat area flat.  Neighbours off
+    the edge of the picture count as level with the sample.
+
+    Random bits would destroy a message just as well, but they cost twice the error in smooth areas, make a flat area
+    (a screenshot, a drawing) incompressible, and read to steganalysis, imgstrip's own included, as a full payload.
+    """
+    p = pairs.astype(np.int32)
+    padded = np.pad(p, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    h, w = p.shape[:2]
+    lean = np.zeros(p.shape, np.int8)
+    for dy in range(3):
+        for dx in range(3):
+            if dy == dx == 1:
+                continue
+            step = padded[dy : dy + h, dx : dx + w] - p
+            lean += step == 1
+            lean -= step == -1
+    upper_half = p >= (full + 1) >> 2
+    return np.where(lean == 0, upper_half, lean > 0).astype(pairs.dtype)
+
+
 def _hidden_colour(px: np.ndarray) -> int:
     """How many pixels hold colour under full transparency (the last channel is alpha)."""
     return int(np.count_nonzero((px[..., -1] == 0) & (px[..., :-1] != 0).any(axis=-1)))
@@ -1090,7 +1121,7 @@ class _Job:
             self._scrub_prnu(frames)
         if self.opts.scrub_alpha:  # after the warp, which resamples alpha into new in-between values
             self._scrub_alpha(frames)
-        if self.opts.scrub_lsb:  # last, so the final low bits are random whatever the warp did
+        if self.opts.scrub_lsb:  # last, so the final low bits are the scrub's whatever the warp did
             self._scrub_lsb(frames)
         data, expected, exact = self._encode(frames, out, loop, src)
         kept = self._kept(out, expected)
@@ -1516,7 +1547,17 @@ class _Job:
         return frame.image.convert("L")
 
     def _scrub_lsb(self, frames: list[Frame]) -> None:
-        rng = np.random.default_rng(int.from_bytes(os.urandom(16), "big"))
+        """Replace the least-significant bit of every sample (``Options.scrub_lsb``).
+
+        The new bit is worked out from the pair values ``x >> 1`` around each sample (``_lsb_from_pairs``) and never
+        from the sample's own low bit, so two pictures that differ only in their low bits come out identical: whatever
+        was kept in them is gone.  (Alpha that is exactly fully clear or fully opaque is kept as it was.  A 254 among
+        solid pixels leans to 255, but a message written as 0 against 1 over clear areas, or as 255 against 253 over
+        solid ones, is not covered: that is ``Options.scrub_alpha``.)  Pictures are done
+        strip by strip with one row of neighbours on each side; the pair
+        values are never changed, so a row that an earlier strip already rewrote is still a faithful neighbour and the
+        result is the same as doing the whole picture at once.
+        """
         skipped = set()
         scrubbed = 0
         for f in frames:
@@ -1526,8 +1567,12 @@ class _Job:
                 f.image = _from_array(rgba if has_alpha else rgba[..., :3], "RGBA" if has_alpha else "RGB")
                 f.alpha = None
             if f.array is not None:
-                arr = f.array
-                f.array = self._randomize_lsb(arr, rng, arr.shape[2] in (2, 4), 0xFFFF)
+                arr = f.array if f.array.flags.writeable else f.array.copy()
+                h, w, c = arr.shape
+                for top, bottom in _strips(h, w * c * arr.itemsize):
+                    lo, hi = max(0, top - 1), min(h, bottom + 1)
+                    arr[top:bottom] = self._lsb_scrubbed(arr[lo:hi], top - lo, bottom - lo, c in (2, 4), 0xFFFF)
+                f.array = arr
                 scrubbed += 1
                 continue
             mode = f.image.mode
@@ -1535,9 +1580,10 @@ class _Job:
                 img = f.image
                 full = 0xFFFF if mode == "I;16" else 0xFF
                 for top, bottom in _strips(img.height, img.width * 4):
-                    arr = _rows(img, top, bottom)
+                    lo, hi = max(0, top - 1), min(img.height, bottom + 1)
+                    arr = _rows(img, lo, hi)
                     arr = arr[..., None] if arr.ndim == 2 else arr
-                    out = self._randomize_lsb(arr, rng, mode in ("LA", "RGBA"), full)
+                    out = self._lsb_scrubbed(arr, top - lo, bottom - lo, mode in ("LA", "RGBA"), full)
                     # The frame owns its image, so each strip is written back in place.
                     img.paste(_from_array(out[..., 0] if out.shape[2] == 1 else out, mode), (0, top))
                 scrubbed += 1
@@ -1545,23 +1591,29 @@ class _Job:
                 skipped.add(mode)
         if scrubbed:
             self.exact = False
-            self.actions.append("randomised the least-significant bit of every colour sample (anti-steganography)")
+            self.actions.append(
+                "replaced the least-significant bit of every colour sample with one worked out from the samples "
+                "around it (anti-steganography)"
+            )
             self.lsb_scrub = stego.SCRUB_APPLIED if scrubbed == len(frames) else stego.SCRUB_PARTIAL
         if skipped:
             self.warnings.append(f"LSB scrubbing not applicable to {', '.join(sorted(skipped))} images")
 
     @staticmethod
-    def _randomize_lsb(arr: np.ndarray, rng, has_alpha: bool, full: int) -> np.ndarray:
-        dtype = arr.dtype
-        bits = rng.integers(0, 2, size=arr.shape, dtype=dtype)
-        out = (arr & ~dtype.type(1)) | bits
+    def _lsb_scrubbed(rows: np.ndarray, first: int, last: int, has_alpha: bool, full: int) -> np.ndarray:
+        """Rows ``first`` to ``last`` of ``rows`` (H, W, C) with every low bit replaced by ``_lsb_from_pairs``.
+
+        The rows outside that range are only neighbours.  Alpha 0 and full alpha are kept exactly, as is the (already
+        cleared) colour under a fully transparent pixel, and a partly transparent pixel never becomes fully clear.
+        """
+        dtype = rows.dtype
+        arr = rows[first:last]
+        out = (arr & ~dtype.type(1)) | _lsb_from_pairs(rows >> 1, full)[first:last]
         if has_alpha:
             alpha = arr[..., -1]
-            # Keep fully opaque / fully transparent alpha exactly, and keep the
-            # (already zeroed) colour of fully transparent pixels.
             keep_alpha = (alpha == 0) | (alpha == full)
-            # A barely visible pixel (alpha 1) must not be randomised to 0: that would hide its colour under a
-            # fully transparent pixel, which the verifier refuses (and which is a hiding place of its own).
+            # A barely visible pixel (alpha 1) must not become 0: that would hide its colour under a fully transparent
+            # pixel, which the verifier refuses (and which is a hiding place of its own).
             keep_alpha |= (alpha != 0) & (out[..., -1] == 0)
             out[..., -1] = np.where(keep_alpha, alpha, out[..., -1])
             out[alpha == 0] = arr[alpha == 0]
@@ -1571,7 +1623,8 @@ class _Job:
         """Close the transparency channel as a hiding place (``Options.scrub_alpha``).
 
         The LSB scrub keeps alpha 0 and 255 exactly (they are what a viewer shows as "gone" and "solid"), which leaves
-        a channel: a message written as 255-versus-254 or 0-versus-1 over a picture's solid or clear areas survives it.
+        a channel: a message written as 0-versus-1 over a picture's clear areas survives it, and so does one written as
+        255-versus-253 over its solid areas (a 254 among solid pixels leans to 255 there, so 255-versus-254 does not).
         Here alpha within the tolerance of fully opaque becomes exactly opaque, alpha within it of fully clear becomes
         exactly clear (and its colour is dropped, as under any clear pixel), and the lowest bit of every partly
         transparent pixel is randomised.  Colour is not touched, so this is separate from the colour-sample scrub.
@@ -1643,12 +1696,39 @@ class _Job:
         q = self.opts.quality if self.opts.quality is not None else DEFAULT_QUALITY.get(fmt, 95)
         return max(1, min(100, int(q)))
 
+    def _fold_repeated_frames(self, frames: list[Frame]) -> list[Frame]:
+        """Fold every frame that looks exactly like the one before it into that frame, adding up their durations.
+
+        Cleaning can make two frames of an animation identical (colour cleared under fully transparent pixels, low bits
+        replaced by the LSB scrub), and Pillow's animation writers fold such frames on their own, so the file would hold
+        fewer frames than it is checked against and verification would refuse it.  Folding them here keeps what is
+        written and what is checked the same, and the report says how many went.
+        """
+        kept = [frames[0]]
+        previous = _rgba_array(frames[0])
+        for f in frames[1:]:
+            current = _rgba_array(f)
+            if np.array_equal(current, previous):
+                kept[-1].duration = (kept[-1].duration or 0) + (f.duration or 0)
+                continue
+            kept.append(f)
+            previous = current
+        folded = len(frames) - len(kept)
+        if folded:
+            self.actions.append(
+                f"folded {folded} animation frame{'s' if folded != 1 else ''} that cleaning made identical to the "
+                "frame before into that frame (durations added)"
+            )
+        return kept
+
     def _encode(self, frames: list[Frame], out: str, loop, src: str):
         """Returns (file bytes, frames as written for comparison, lossless?)."""
         if frames[0].array is not None:
             return self._encode_16bit(frames[0], out)
         frames = self._canonical_model(frames, out)
         frames = [self._adapt(f, out) for f in frames]
+        if len(frames) > 1 and out != "TIFF":  # pages of a TIFF are documents, not moments of an animation
+            frames = self._fold_repeated_frames(frames)
         animated = len(frames) > 1
         # One representation of timing: whole, non-negative milliseconds (GIF then stores tens of them).
         durations = [max(0, int(round(f.duration or 0))) for f in frames]

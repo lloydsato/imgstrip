@@ -205,14 +205,24 @@ def test_a_message_in_the_alpha_channel_is_gone_after_the_scrub(kind, d):
     assert 0.42 < agreement(kind, result.data, bits, d) < 0.58, "the message must read back as chance"
 
 
-def test_the_old_hole_is_what_the_new_option_closes():
-    """255-versus-254 survives the colour scrub in part; with the alpha scrub on it does not survive at all."""
+@pytest.mark.parametrize(("kind", "d"), [("clear", 1), ("opaque", 2)])
+def test_the_old_hole_is_what_the_new_option_closes(kind, d):
+    """0-versus-1 over clear areas, or 255-versus-253 over solid ones, survives the colour scrub; the alpha scrub closes it."""
+    data, bits = covered(kind, d)
+    only_colour = strip_image(data, Options(scrub_lsb=True))
+    assert only_colour.alpha_scrub == stego.ALPHA_OFF
+    assert agreement(kind, only_colour.data, bits, d) == 1.0  # the documented gap of --scrub-lsb on its own
+    both = strip_image(data, Options(scrub_lsb=True, scrub_alpha=True))
+    assert 0.42 < agreement(kind, both.data, bits, d) < 0.58
+
+
+def test_the_colour_scrub_on_its_own_evens_out_255_versus_254_over_solid_areas():
+    """254 and 255 differ only in the low bit, and a 254 whose neighbours are all 254 or 255 leans to 255."""
     data, bits = covered("opaque", 1)
     only_colour = strip_image(data, Options(scrub_lsb=True))
     assert only_colour.alpha_scrub == stego.ALPHA_OFF
-    assert agreement("opaque", only_colour.data, bits) > 0.65  # the documented gap of --scrub-lsb on its own
-    both = strip_image(data, Options(scrub_lsb=True, scrub_alpha=True))
-    assert 0.42 < agreement("opaque", both.data, bits) < 0.58
+    assert (seen_alpha(only_colour.data) == 255).all()
+    assert 0.42 < agreement("opaque", only_colour.data, bits) < 0.58
 
 
 def test_a_message_hidden_with_a_bigger_difference_survives_the_default_tolerance_and_a_wider_one_closes_it():

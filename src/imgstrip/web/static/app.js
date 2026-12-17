@@ -46,7 +46,7 @@
   // What each switch does, in plain words, for its (i) button. Written for someone who has never heard of the jargon.
   const INFO = {
     deep: 'Looks inside the picture itself for a secret message, not only at the labels stuck to the file. It takes a little longer. If it finds nothing, that is not proof that nothing is hidden.',
-    scrub_lsb: 'Some people hide a secret message by changing the tiniest bit of every colour dot in a picture. This switch shuffles those tiny bits, which destroys such a message. The picture looks the same to your eyes. It only covers this one way of hiding things.',
+    scrub_lsb: 'Some people hide a secret message by changing the tiniest bit of every colour dot in a picture. This switch replaces those tiny bits with ones worked out from the dots around them, which destroys such a message. The picture looks the same to your eyes. It only covers this one way of hiding things.',
     scrub_alpha: 'Some pictures have see-through parts, and a message can be hidden in how see-through each dot is. This switch turns almost-clear dots fully clear and almost-solid dots fully solid, which wipes that message. Pictures with no see-through parts are left alone.',
     scrub_prnu: 'Every camera sensor leaves a faint pattern in its photos, a bit like a fingerprint. This switch nudges parts of the picture by a few dots to blur that pattern, so the photo is harder to tie to one camera. It changes the picture very slightly, and nobody can prove it worked.',
     random_name: 'File names like IMG_20240517_133700 can tell people when a photo was taken. This gives each cleaned file a random name instead.',

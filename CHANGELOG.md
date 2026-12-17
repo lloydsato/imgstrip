@@ -3,6 +3,37 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## Unreleased
+
+### Changed
+
+- **`--scrub-lsb` writes bits that look like the picture's own, not random ones.** Each new least-significant bit is
+  worked out from the rest of the value (`x >> 1`, which the scrub keeps) and from the samples around it, never from
+  the old bit, so two pictures that differ only in their low bits come out byte for byte the same: a message kept in
+  them is gone, as before. A sample leans towards the side most of its eight neighbours are on, ignoring neighbours
+  across an edge; in a flat area it goes to the value nearer the end of the range, so pure white and pure black stay
+  exact and a flat area stays flat. Random bits destroyed a message just as well but cost about twice the error in
+  smooth areas, made flat areas incompressible (a screenshot grew about fourteen times), and made every cleaned file
+  read to steganalysis, `--deep` included, as one carrying a full payload. On 500 images of the public Stego Images
+  Dataset (real JavaScript, HTML, PowerShell, URL and Ethereum payloads embedded with an LSB tool), every one of the
+  499 that differ from their clean original only in the low bits came out identical to the cleaned clean original;
+  `--deep` flagged none of the cleaned files (random bits: all of them); files were 0.98 times the size of the clean
+  original (random bits: 6.45 times), and PSNR against it rose from 51.1 to 53.7 dB. The output no longer depends on
+  chance, so the same input always gives the same file.
+- **`--scrub-lsb` on its own now evens out a 255-versus-254 message in the alpha channel of solid areas.** 254 and 255
+  differ only in the low bit, and a 254 among solid pixels now becomes 255 (with random bits half of them stayed 254,
+  so about three quarters of such a message could still be read). Alpha 0 and 255 are still kept exactly, so 0-versus-1
+  over clear areas, or a wider difference such as 255-versus-253, still needs `--scrub-alpha`.
+
+### Fixed
+
+- **An animation whose frames become identical once cleaned is no longer refused.** Pillow's animation writers fold a
+  frame that repeats the one before it, so an animated PNG whose frames differed only in colour hidden under fully
+  transparent pixels was written with fewer frames than it was checked against, and the run failed with "output has 1
+  frame(s), expected 2". With the new `--scrub-lsb` the same happens to frames that differed only in their low bits.
+  Such frames are now folded into the frame before them first (durations added, so the animation plays as long), and
+  the report says how many.
+
 ## [2.1.1]
 
 Fixes from a security audit of 2.1.0: seventeen issues, none of which lets hidden data reach a cleaned file or

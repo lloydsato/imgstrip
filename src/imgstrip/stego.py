@@ -6,8 +6,9 @@ ever *find* something; it can never show that nothing is there.  Every consumer
 and the wording lives here so the surfaces cannot drift apart:
 
 ``detected``      a pixel test flagged likely or possible LSB steganography.
-``scrubbed``      the least-significant bit of every colour sample was randomised
-                  while cleaning, which destroys LSB-replacement payloads.
+``scrubbed``      the least-significant bit of every colour sample was replaced while
+                  cleaning, with one worked out from the rest of the picture and never
+                  from the old bit, which destroys LSB-replacement payloads.
 ``not_detected``  the pixel tests ran and found nothing.  Not proof of absence.
 ``not_scanned``   nothing was tested (not requested, or the format has no pixel
                   values the test can read).
@@ -63,7 +64,8 @@ _HEADLINES = {
 _CAVEATS = {
     DETECTED: (
         "This is statistical evidence, not a decoded message, and it can be a false alarm. "
-        "A file whose bits were randomised by LSB scrubbing reads the same way."
+        "Random low bits, such as those written by other scrubbing tools (or by imgstrip 2.1.1 and earlier), "
+        "read the same way."
     ),
     SCRUBBED: (
         "This destroys LSB-replacement payloads. It does not cover other ways of hiding data, "
@@ -106,9 +108,9 @@ class Verdict:
         if self.state == DETECTED:
             return f"pixel statistics indicate LSB steganography{detail}"
         if self.state == SCRUBBED:
-            text = "the least-significant bit of every colour sample was randomised"
+            text = "the least-significant bit of every colour sample was replaced"
             if not self.complete:
-                text = "the least-significant bit was randomised where the image allowed it"
+                text = "the least-significant bit was replaced where the image allowed it"
             if self.source == DETECTED:
                 text += "; the original was flagged for LSB steganography"
             return text + detail

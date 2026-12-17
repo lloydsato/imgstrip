@@ -251,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     proc.add_argument(
         "--scrub-lsb",
         action="store_true",
-        help="randomise least-significant bits to destroy LSB steganography (changes pixels by at most 1)",
+        help="replace least-significant bits to destroy LSB steganography (changes pixels by at most 1)",
     )
     proc.add_argument(
         "--scrub-alpha",
