@@ -272,12 +272,13 @@ def test_scrub_lsb_changes_at_most_one_level_and_destroys_payload(fx):
     result = strip_image(buf.getvalue(), Options(scrub_lsb=True))
     out = np.asarray(decode(result.data)).astype(int)
     assert np.abs(out - clean.astype(int)).max() == 1
-    # The LSB plane is now random noise, which steganalysis reads as a large payload
-    # (estimates on this small image range ~0.65-1.0 over many runs).
-    assert max(lsb_payload_estimate(out[..., c].astype(np.uint8)) for c in range(3)) > 0.5
-    # ... and carries no information about the original LSB plane.
-    agreement = ((out & 1) == (clean & 1)).mean()
-    assert 0.45 < agreement < 0.55
+    # A message in the low bits is gone: the same picture carrying one comes out byte for byte the same.
+    payload = (clean & 0xFE) | np.random.default_rng(9).integers(0, 2, clean.shape, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(payload).save(buf, "PNG")
+    assert strip_image(buf.getvalue(), Options(scrub_lsb=True)).data == result.data
+    # The new bits look like a picture's own, not like a payload (random bits read as one, at 0.65 to 1.0 here).
+    assert max(lsb_payload_estimate(out[..., c].astype(np.uint8)) for c in range(3)) < 0.12
 
 
 def test_scrub_lsb_keeps_opaque_and_transparent_alpha(fx):
@@ -296,16 +297,15 @@ def test_scrub_lsb_never_turns_a_faint_pixel_fully_transparent(mode):
     arr[..., -1] = rng.choice([1, 2, 3, 254], size=(24, 24))  # barely visible and nearly opaque, never 0 or 255
     buf = io.BytesIO()
     Image.fromarray(arr, mode).save(buf, "PNG")
-    for _ in range(8):  # the scrub is random: one lucky run proves nothing
-        result = strip_image(buf.getvalue(), Options(scrub_lsb=True))
-        assert result.lsb_scrub == "applied"
-        out = np.asarray(Image.open(io.BytesIO(result.data)).convert(mode))
-        assert (out[..., -1] > 0).all(), "a barely visible pixel became fully transparent"
-        assert (np.abs(out.astype(int) - arr.astype(int)) <= 1).all()
+    result = strip_image(buf.getvalue(), Options(scrub_lsb=True))
+    assert result.lsb_scrub == "applied"
+    out = np.asarray(Image.open(io.BytesIO(result.data)).convert(mode))
+    assert (out[..., -1] > 0).all(), "a barely visible pixel became fully transparent"
+    assert (np.abs(out.astype(int) - arr.astype(int)) <= 1).all()
 
 
 @pytest.mark.parametrize(("dtype", "full", "channels"), [(np.uint8, 0xFF, 4), (np.uint16, 0xFFFF, 4), (np.uint16, 0xFFFF, 2)])
-def test_lsb_randomiser_keeps_alpha_zero_full_and_nonzero(dtype, full, channels):
+def test_lsb_scrub_keeps_alpha_zero_full_and_nonzero(dtype, full, channels):
     from imgstrip.core import _Job
 
     rng = np.random.default_rng(3)
@@ -313,11 +313,10 @@ def test_lsb_randomiser_keeps_alpha_zero_full_and_nonzero(dtype, full, channels)
     alpha = rng.choice([0, 1, 2, full - 1, full], size=(64, 64)).astype(dtype)
     arr[..., -1] = alpha
     arr[alpha == 0, :-1] = 0  # the engine clears the colour under transparent pixels first
-    for seed in range(6):
-        out = _Job._randomize_lsb(arr, np.random.default_rng(seed), True, full)
-        assert np.array_equal(out[..., -1] == 0, alpha == 0)  # transparent stays, nothing new becomes transparent
-        assert (out[..., -1][alpha == full] == full).all()  # opaque stays (254 may round up to 255: one level)
-        assert (np.abs(out.astype(np.int64) - arr.astype(np.int64)) <= 1).all()
+    out = _Job._lsb_scrubbed(arr, 0, len(arr), True, full)
+    assert np.array_equal(out[..., -1] == 0, alpha == 0)  # transparent stays, nothing new becomes transparent
+    assert (out[..., -1][alpha == full] == full).all()  # opaque stays (254 may round up to 255: one level)
+    assert (np.abs(out.astype(np.int64) - arr.astype(np.int64)) <= 1).all()
 
 
 @pytest.mark.parametrize("mode", ["RGBA", "LA"])

@@ -19,7 +19,7 @@
   const UNSUPPORTED = 'unsupported';
 
   const LOSSY = ['JPEG', 'WEBP', 'AVIF', 'HEIF'];
-  const NO_LSB_MODES = ['1', 'I', 'F'];            // no 8/16-bit samples whose lowest bit could be randomised
+  const NO_LSB_MODES = ['1', 'I', 'F'];            // no 8/16-bit samples whose lowest bit could be replaced
   const NO_FINGERPRINT_MODES = ['P', '1', 'I', 'F']; // palette, 1-bit and 32-bit images carry no usable sensor noise
   const ANIMATED_SOURCES = ['GIF', 'WEBP', 'AVIF'];  // formats whose frames are all kept when saved as PNG
 

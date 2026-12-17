@@ -189,7 +189,7 @@ def test_the_engine_reports_the_scrub_it_applied(photo):
     assert strip_image(src, Options()).lsb_scrub == stego.SCRUB_OFF
     r = strip_image(src, Options(scrub_lsb=True))
     assert r.lsb_scrub == stego.SCRUB_APPLIED
-    assert any("randomised the least-significant bit" in a for a in r.actions)
+    assert any("replaced the least-significant bit" in a for a in r.actions)
 
 
 def test_a_scrub_that_cannot_be_applied_is_reported_and_claims_no_action():
@@ -197,7 +197,7 @@ def test_a_scrub_that_cannot_be_applied_is_reported_and_claims_no_action():
     Image.fromarray((np.random.default_rng(0).random((64, 64)) > 0.5)).save(bilevel, "PNG")
     r = strip_image(bilevel.getvalue(), Options(scrub_lsb=True))
     assert r.lsb_scrub == stego.SCRUB_NOT_APPLIED
-    assert not any("randomised" in a for a in r.actions)
+    assert not any("least-significant bit" in a for a in r.actions)
     assert any("not applicable" in w for w in r.warnings)
     assert r.pixels_exact, "nothing was changed, so the pixels are still exact"
 
@@ -217,13 +217,21 @@ def test_a_partial_scrub_is_reported_as_partial(photo):
 
 
 def test_animations_are_scrubbed_in_every_frame(photo):
-    r = strip_image(apng_of([photo, lsb_payload(photo)]), Options(scrub_lsb=True))
+    # (Two frames that differed only in their low bits would come out identical and be folded into one: see
+    # tests/test_scrub_lsb.py.)
+    r = strip_image(apng_of([photo, lsb_payload(fixtures.photo(240, 180, 3))]), Options(scrub_lsb=True))
     assert r.lsb_scrub == stego.SCRUB_APPLIED and r.frames == 2
 
 
-def test_a_scrubbed_file_reads_as_a_payload_to_the_detector_which_is_why_the_state_is_separate(photo):
-    r = strip_image(png_of(photo), Options(scrub_lsb=True))
-    assert scan_pixels(r.data).verdict.state == stego.DETECTED
+def test_a_scrubbed_file_does_not_read_as_a_payload_but_the_state_still_comes_from_the_engine(photo):
+    # The scrub writes bits that look like the picture's own, so scanning the cleaned file does not flag it (random
+    # bits, which earlier versions wrote, read as a full payload).  "Scrubbed" is still what the engine reports it
+    # did, never something inferred from a scan.
+    source = png_of(lsb_payload(photo))
+    assert scan_pixels(source).verdict.state == stego.DETECTED
+    r = strip_image(source, Options(scrub_lsb=True))
+    assert r.lsb_scrub == stego.SCRUB_APPLIED
+    assert scan_pixels(r.data).verdict.state == stego.NOT_DETECTED
 
 
 def test_credentials_record_the_scrub_that_happened_not_the_one_asked_for(creds, signer, fx):
