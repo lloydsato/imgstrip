@@ -160,7 +160,7 @@ The defaults already remove metadata, hidden containers and appended data. The s
 | Messages hidden in the low bits of pixels (LSB) | `--scrub-lsb`<br>(look first with `--deep`) | Changes each value by at most 1/255. Invisible |
 | Messages hidden in the transparency (alpha) layer of a PNG, WebP, GIF or TIFF | `--scrub-alpha`<br>(add `--scrub-lsb` for the colours too) | Pixels within 5/255 of solid or clear become exactly solid or clear. `--scrub-lsb` leaves alpha 0 and 255 alone, so it does not cover this |
 | Messages hidden in a JPEG's DCT coefficients (JSteg, F5, steghide, J-UNIWARD...) | `--scrub-dct` | Costs picture quality. The report says how much |
-| A photo being linked to your specific camera (sensor fingerprint) | `--scrub-prnu` | Moves parts of the picture by a few pixels. Strong reduction, never proof |
+| A photo being linked to your specific camera (sensor fingerprint) | `--scrub-prnu` | Replaces the finest grain and moves parts of the picture by a pixel or a few. Strong reduction, never proof |
 | Colours that must stay exact | `--icc sanitize` | Embeds a rebuilt, anonymous colour profile |
 | Showing readers the image was sanitised, not altered | `--c2pa` | Needs `pip install 'imgstrip[c2pa]'` and a signing certificate |
 | Being able to show later exactly what was done to a file (evidence work) | `--record DIR` | A separate signed text file with both hashes and what was done. Sign it with your own key (`pip install 'imgstrip[record]'`). It names the original, so it stays with the evidence |
@@ -255,7 +255,7 @@ Removed: EXIF, GPS, XMP, IPTC, comments, camera serial numbers, embedded thumbna
 No tool can do everything, and it's better to know the limits up front.
 
 - **What's in the picture stays.** Faces, street signs, reflections and landmarks can reveal more than any tag.
-- **Your camera's sensor fingerprint stays** unless you use `--scrub-prnu`. Even then, nobody can prove it's gone, and the scrub is not reliable against anyone who holds another photo of the same scene (a thumbnail, a second shot, the original document). Its strength was measured in simulation, not on real cameras, and it costs about 20 dB PSNR against the original; text can shift by several pixels.
+- **Your camera's sensor fingerprint stays** unless you use `--scrub-prnu`. Even then, nobody can prove it's gone. On 24 photos from six real phones it brought the match from a median PCE of about 6,300 down to 28, the level of an unrelated phone, and to 32 (worst 85, where 60 means a match) even for an attacker who could undo its warp exactly. Dense fine texture such as foliage comes out slightly softer and grainier at 100 % zoom, and text can shift by a few pixels.
 - **File names can leak dates** (`IMG_20240517_133700.jpg`). Use `--random-name` (the web app has a Random file names switch).
 - **`--check` is a structural check, not proof.** It lists what a file's container holds. It does not look inside compressed picture data, so it cannot see data hidden in JPEG image data or in the pixels (use `--deep` for the pixel tests).
 - **A clean scan isn't proof.** "Not detected" means the tests found nothing, not that nothing is hidden.

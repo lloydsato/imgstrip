@@ -48,7 +48,7 @@
     deep: 'Looks inside the picture itself for a secret message, not only at the labels stuck to the file. It takes a little longer. If it finds nothing, that is not proof that nothing is hidden.',
     scrub_lsb: 'Some people hide a secret message by changing the tiniest bit of every colour dot in a picture. This switch replaces those tiny bits with ones worked out from the dots around them, which destroys such a message. The picture looks the same to your eyes. It only covers this one way of hiding things.',
     scrub_alpha: 'Some pictures have see-through parts, and a message can be hidden in how see-through each dot is. This switch turns almost-clear dots fully clear and almost-solid dots fully solid, which wipes that message. Pictures with no see-through parts are left alone.',
-    scrub_prnu: 'Every camera sensor leaves a faint pattern in its photos, a bit like a fingerprint. This switch nudges parts of the picture by a few dots to blur that pattern, so the photo is harder to tie to one camera. It changes the picture very slightly, and nobody can prove it worked.',
+    scrub_prnu: 'Every camera sensor leaves a faint pattern in its photos, a bit like a fingerprint. This switch swaps the photo\'s finest grain, where that pattern lives, for fresh grain, then nudges parts of the picture by a dot or two, so the photo is much harder to tie to one camera. Very fine texture such as leaves can look slightly softer up close, and nobody can prove it worked.',
     random_name: 'File names like IMG_20240517_133700 can tell people when a photo was taken. This gives each cleaned file a random name instead.',
     c2pa: 'Adds a signed note to the cleaned file. The note says you removed the hidden information and whether the picture itself is unchanged. It does not say who took the photo or that it is real. You need your own certificate to sign.',
     c2pa_commit: 'Locks a secret fingerprint of the original photo inside the note, so that later you can prove which original a cleaned photo came from. Only the receipt you download can open it, and it is lost when you close imgstrip unless you save it.',
@@ -1424,7 +1424,7 @@
     out.push(...dctBlock(res.dct));
     out.push(...alphaBlock(res.alpha));
     if (res.prnu) {
-      out.push(note("The camera's sensor noise pattern was scrambled by a random warp of the pixels. Matching this photo to its camera should now fail, but unlike the checks above that cannot be proven."));
+      out.push(note("The camera's sensor noise pattern was replaced with fresh grain and what was left scrambled by a random warp of the pixels. Matching this photo to its camera should now fail, but unlike the checks above that cannot be proven."));
     } else if (res.output_format !== 'GIF' && !res.warnings.some((w) => w.includes('sensor-fingerprint'))) {
       out.push(note("The pixels still carry the camera's sensor noise pattern, which can link this photo to one camera. Turn on Disrupt camera fingerprint in Options to scramble it."));
     }

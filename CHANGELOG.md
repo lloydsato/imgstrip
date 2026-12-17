@@ -7,6 +7,19 @@ tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `
 
 ### Changed
 
+- **`--scrub-prnu` takes the camera's sensor fingerprint out of the picture before it warps it.** The warp alone
+  only desynchronised the pattern: an attacker who could undo the warp (for example by registering the photo to
+  another shot of the same scene) got it all back. Now the finest grain, where the pattern lives, is replaced with
+  fresh random grain of the same strength first. Each pixel is predicted from its neighbours alone (non-local means
+  that never looks at the pixel itself or the eight pixels touching it, into which a phone's demosaicing spreads the
+  pattern); detail the neighbours cannot predict, such as an edge, is kept but taken from the two neighbours along
+  it. The camera's noise level is measured in every photo per brightness and colour channel, and brightness bands
+  made only of texture are recognised, so foliage is not mistaken for noise. The warp is now half as large (about
+  1.9 px typical at 1 MP, 3.5 px at 12 MP). On 24 photos from six phones of the VISION dataset, with the phones'
+  fingerprints known, the median PCE was 28 (unscrubbed: about 6,300; other phones: 29); an attacker who undid the
+  warp exactly got a median of 32, worst 85, where the warp alone gave 3,526, worst 16,930. PSNR against the original
+  rose from 21.4 to 24.0 dB. Dense fine texture comes out slightly softer and grainier at 100 % zoom, and a 12 MP
+  photo takes about 15 s on one core (about 5 s on four).
 - **`--scrub-lsb` writes bits that look like the picture's own, not random ones.** Each new least-significant bit is
   worked out from the rest of the value (`x >> 1`, which the scrub keeps) and from the samples around it, never from
   the old bit, so two pictures that differ only in their low bits come out byte for byte the same: a message kept in

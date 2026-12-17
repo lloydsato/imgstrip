@@ -109,7 +109,7 @@ Originals are never modified unless you pass `--in-place`. Existing outputs are 
 | `--scrub-alpha` | Destroy data hidden in the transparency (alpha) channel, which `--scrub-lsb` leaves alone wherever alpha is exactly clear or exactly opaque. Alpha within `--alpha-tolerance` levels of fully opaque becomes exactly opaque, alpha near fully clear becomes exactly clear (and loses its colour), and the lowest bit of every partly transparent pixel is randomised. Colour is not touched. Off unless given. See [below](#hidden-data-in-the-transparency-channel---scrub-alpha). |
 | `--alpha-tolerance N` | With `--scrub-alpha`: how many levels (of 255) from fully opaque or clear still count as such. 1 to 32, default 5; an even number is rounded up to the next odd one. Giving it without `--scrub-alpha` is a usage error. |
 | `--deep` | Also decode the pixels and look for hidden data, with `--check` or while cleaning. A scan that finds nothing is not proof that nothing is hidden. See [below](#hidden-data-in-the-pixels-detected-scrubbed-not-detected). |
-| `--scrub-prnu` | Disrupt the camera's sensor fingerprint (PRNU) with a smooth random warp that moves parts of the picture by a few pixels. Not combinable with `--jpeg-lossless`, `--jpeg-canonical` or `--scrub-dct`. See [Camera sensor fingerprint](#camera-sensor-fingerprint-prnu). |
+| `--scrub-prnu` | Disrupt the camera's sensor fingerprint (PRNU): replace the picture's finest grain with fresh grain, then apply a smooth random warp that moves parts of the picture by a pixel or a few. Not combinable with `--jpeg-lossless`, `--jpeg-canonical` or `--scrub-dct`. See [Camera sensor fingerprint](#camera-sensor-fingerprint-prnu). |
 | `--optimize` | Try extra PNG compression strategies (slower, smaller). |
 | `--independent-jpeg-check` | Also decode JPEG output with imgstrip's own JPEG decoder, which shares no code with libjpeg, and require it to agree with the written pixels and with libjpeg. Pure Python, about 0.3 s per megapixel, so off unless given. |
 | `--no-sandbox` | Decode inputs in imgstrip's own process instead of a separate, restricted one (see [Decoding in a sandbox](#decoding-in-a-sandbox)). Saves time: measured on a two-core test machine, the sandbox adds about 5 to 10 ms for a small picture and about 0.2 s for a 12-megapixel photo (the pixels cross a pipe), plus about 0.2 s once per run to start; a decoder bug that a hostile file triggers then runs with everything the process holds. |
@@ -328,35 +328,66 @@ Before anything is written the output is re-read with the codec and the coeffici
 
 ## Camera sensor fingerprint (PRNU)
 
-Every image sensor has a tiny, permanent pattern of pixel-to-pixel sensitivity differences, the photo-response non-uniformity (PRNU). It is not metadata: it is in the pixels, it survives JPEG compression and colour conversion, and anyone who holds other photos from the same camera (or the camera itself) can estimate it and test whether a given picture came from that sensor ([Lukáš, Fridrich & Goljan, 2006](https://doi.org/10.1109/TIFS.2006.873602)). **Plain cleaning does not touch it**: in the simulation below, a cleaned photo is still matched to its camera with a peak-to-correlation energy (PCE) of about 10,000, where the usual threshold is 60.
+Every image sensor has a tiny, permanent pattern of pixel-to-pixel sensitivity differences, the photo-response non-uniformity (PRNU). It is not metadata: it is in the pixels, it survives JPEG compression and colour conversion, and anyone who holds other photos from the same camera (or the camera itself) can estimate it and test whether a given picture came from that sensor ([Lukáš, Fridrich & Goljan, 2006](https://doi.org/10.1109/TIFS.2006.873602)). **Plain cleaning does not touch it**: in the tests below, cleaned photos from real phones were still matched to their phone with a median peak-to-correlation energy (PCE) of about 6,300, where the usual threshold is 60.
 
 `--scrub-prnu` (web app: *Disrupt camera fingerprint*) is opt-in, because it changes pixels.
 
 **Why not just add noise?** The match is a correlation over millions of pixels, so noise a viewer cannot see leaves it intact: in the simulation, noise of 2 grey levels moved the PCE from 10,700 to 9,200, and even clearly visible noise (8 levels, PSNR 30 dB) left it at 4,500. The test suite keeps a regression test for this, so the scrub is never "simplified" to noise. A rigid shift or rotation does not work either, because the detector searches over shifts.
 
-**What it does instead** is *desynchronise* the sensor pattern. The detector is a matched filter: it needs every pixel's noise at the position the fingerprint expects. imgstrip moves every part of the picture by a different, smooth, random amount, so no global shift or rotation can line the noise up again:
+**What it does instead** is two things: it takes the pattern out of the picture's finest grain, and then it *desynchronises* whatever is left.
 
-* the displacement field is smooth (correlation length 28 px at 1 MP) and has a *uniform* distribution of values, which leaves fewer pixels near their original position than a Gaussian field of the same size; what the detector can still see is, to a good approximation, the share of pixels that stayed put;
-* the amplitude grows with the fourth root of the pixel count (about 3.8 px typical at 1 MP, 7 px at 12 MP, at most 8 and 16 px): a larger image gives the detector more pixels to work with, so the warp has to be larger in pixels, though not relative to the picture (0.1–0.4 % of the width);
-* **edge-parallel**: where a single edge direction dominates (a horizon, a building edge, a doorframe) the motion perpendicular to the edge is removed, so the edge slides along itself instead of bending. On an isolated straight line this cut the mean displacement of the line from 2.5 px to 0.2 px (diagonals: 2.4 px to 0.5 px). Flat and textured regions, where any displacement is invisible and where the fingerprint is easiest to read, move freely;
-* one warp is used for every colour channel and every frame of an animation, so there is no colour fringing and nothing flickers. It is drawn from operating-system entropy, so it cannot be reproduced from imgstrip's algorithm alone. It is not secret from an attacker who holds a photo of the same scene, though: see "What this does not show";
+*Regrain.* The pattern rides on the grain, the finest detail of the picture. imgstrip replaces that grain with fresh random grain of the same local strength, so the photo keeps its texture but not the camera's pattern. The difficulty is deciding what to keep. A plain "smooth part plus grain" split does not work, because at edges and in texture the smooth part has to hold each pixel's own value, and the pixel's share of the pattern comes with it. So:
+
+* **each pixel is predicted from its neighbours alone**: a weighted mean of the pixels up to 4 px away whose surroundings look like its own (non-local means), compared on a lightly denoised copy and measured in units of the camera's own noise at that brightness. The pixel's own value never enters, and neither do the 8 pixels touching it: a phone's demosaicing and JPEG compression spread each pixel's share of the pattern into its neighbours (in the measured phone fingerprints the correlation between neighbouring pixels is +0.2 to +0.4), so leaning on them would carry the pattern along;
+* **real detail is kept, but taken from the neighbours.** Where a pixel differs from the prediction by more than 3 noise levels (an edge, a line), its detail is taken from the two neighbours along that edge, never from the pixel itself;
+* **everything else is replaced by fresh grain** of the same local strength (at most 1.5 times the camera's noise), drawn from operating-system entropy. The camera's noise level is measured in every photo, for each brightness and colour channel, from 8 × 8 blocks that look like nothing but noise. A brightness band made only of texture (foliage, gravel) is recognised by how widely its blocks vary and is not trusted, so texture is not mistaken for strong noise and swapped for speckle;
+* it works in strips of rows, so memory does not grow with the picture. A 12 MP photo takes about 15 s on one core and about 5 s on four (the result is identical either way).
+
+*Warp.* The detector is a matched filter: it needs every pixel's noise at the position the fingerprint expects. imgstrip moves every part of the picture by a different, smooth, random amount, so no global shift or rotation can line up what the regrain left:
+
+* the displacement field is smooth (correlation length 28 px at 1 MP) and has a *uniform* distribution of values, which leaves fewer pixels near their original position than a Gaussian field of the same size;
+* the amplitude grows with the fourth root of the pixel count (about 1.9 px typical at 1 MP and 3.5 px at 12 MP, at most 4 and 8 px). Because the regrain has already taken the pattern out, the warp is half as large as when it was the only defence;
+* **edge-parallel**: where a single edge direction dominates (a horizon, a building edge, a doorframe) the motion perpendicular to the edge is removed, so the edge slides along itself instead of bending. On an isolated straight line this cut the mean displacement of the line from 1.3 px to 0.2 px (diagonals: 1.2 px to 0.26 px). Flat and textured regions move freely;
+* one warp and one grain are used for every colour channel and every frame of an animation, so there is no colour fringing and nothing flickers;
 * bicubic resampling, with the border pinned so no sample ever leaves the image. 16-bit images keep full precision.
 
 Palette images (GIF, 8-bit PNG), colour-keyed images and images under 48 px on a side carry no usable fingerprint and cannot be resampled without changing their colours; they are left alone and the report says so. `--jpeg-lossless` copies the compressed data bit-for-bit and so cannot be combined with the scrub: the run fails rather than quietly doing nothing. The output is still verified: it decodes to exactly the pixels that were written.
 
 ### How well does it work?
 
-Measured against simulated attackers, through the real engine and the default settings. A simulated camera with a multiplicative fingerprint (σ = 1.2 %, shot and read noise, JPEG q92) took photographs of real scenes (the scikit-image sample photos). The attacker estimated the fingerprint from 20–30 photos with the standard wavelet-denoising estimator and tested with PCE; two further attackers searched for local alignment tile by tile (32 and 64 px tiles). A second, unrelated camera is the control.
+Every attacker below knows the camera's fingerprint. The *standard detector* tests the scrubbed photo as it is. The hardest attacker *undoes imgstrip's warp exactly* before testing (in these tests, from the warp's own record): it stands in for anyone who could estimate the warp perfectly, for example by registering the photo to another shot of the same scene. A PCE of 60 is the usual "same camera" threshold, and unrelated cameras score about 20–50.
 
-| Image size | Cleaned only | With `--scrub-prnu` | Other camera (control) |
-|---|---|---|---|
-| 1 MP | PCE 10,600 | **23** (worst of 20 photos: 30) | 23 (worst 27) |
-| 6 MP | PCE 72,600 | **26–28** (worst of 12 photos: 34) | 26 (worst 28) |
-| 12 MP | PCE 117,000 | **27–30** (worst of 8 photos: 44) | 30 (worst 32) |
+**Real phones.** Six phones from the VISION dataset ([Shullani et al., 2017](https://doi.org/10.1186/s13635-017-0067-2)): two Samsung Galaxy S3 Mini, two Apple iPhone 4s, a Huawei P9 and an LG D290, at 5 to 12 MP. Each phone's fingerprint came from 25 flat-field shots with the widely used wavelet-Wiener estimator. Four natural photos per phone were scrubbed by imgstrip and tested against their own phone and against every other phone of the same resolution; each of those models appears twice, so the controls include a phone of the same model.
 
-Median PCE (the range is two independent runs); 60 is the usual "same camera" threshold, and every scrubbed photo stayed below it. The two tile-search attackers saw 2–6 % of the excess over the control level that unscrubbed photos show. Along the way the sweeps showed that a Gaussian field needs about 1.7 times the amplitude for the same result, and that an earlier 2.5 px base amplitude left 17 % of 1 MP photos above the threshold.
+| 24 photos, PCE | Standard detector | Warp undone exactly | Other phones (control) | PSNR |
+|---|---|---|---|---|
+| Cleaned only | 6,311 (23 of 24 above 60) | – | 30 | – |
+| Warp alone (before this version) | 28 | 3,526 (worst 16,930) | 29 | 21.4 dB |
+| `--scrub-prnu` | **28** (worst 40) | **32** (worst 85) | 29 | 24.0 dB |
 
-**What this does not show.** It is a simulation: real sensors have additional structure (demosaicing, per-camera processing) that the model leaves out, and no real-camera corpus was available. An attacker who holds any aligned reference of the same scene (another photo, a thumbnail, the original document) does not need to know imgstrip's algorithm: generic optical-flow registration to that reference restored much of the match in an independent simulation (the PCE of scrubbed photos rose from about 25 to hundreds or thousands, while controls stayed below 30). Do not rely on this scrub when the scene can be photographed again. The independent review also measured about 20 dB PSNR and text shifts of up to roughly 7 px at 1 MP, and found that at about five times the stated signal strength, smooth or upsampled scenes can still match without any registration. At crossings of strong lines and in dense grids (brick, tiles, window frames) the motion cannot vanish without leaving that area aligned, so lines there can still wobble by a few pixels, and fine grain softens slightly where resampling falls between pixels. **Nothing here is a proof**: no tool can show that a fingerprint is gone from one file (there is nothing to compare it with), so `--check` does not report it and the report cannot give the file a seal for it. Treat it as a strong reduction of the standard attack, not as an erasure.
+Median PCE. With the warp undone, 4 of the 24 scrubbed photos stayed above 60, at 64–85; the same photos scored 6,600–10,100 with the warp alone.
+
+**Real webcams.** Ten webcams from the [unibuc-cs/PRNU](https://huggingface.co/datasets/unibuc-cs/PRNU) dataset, each fingerprinted from 25 captures of one scene. Four captures of a different scene from each of the six webcams that can be identified at all were scrubbed and tested against their own fingerprint and the other nine (five of them the same model). Unscrubbed, the median PCE was 228 (other webcams: 46). With the warp alone it was 27, but 153 (worst 373) once the warp was undone. With `--scrub-prnu` it was **26**, and **26 (worst 30)** with the warp undone: every capture stayed below 60. PSNR against the original rose from 20.8 to 23.7 dB.
+
+**Simulation.** A simulated camera with a multiplicative fingerprint (σ = 1.2 %, and a very strong 3 %), shot and read noise and JPEG q92 photographed seven real scenes (the scikit-image sample photos, 1 MP). Besides the standard detector (the better of two residual extractors), one attacker registered the scrubbed photo to the clean scene with optical flow before testing.
+
+| Fingerprint | | Standard detector | Optical-flow registration | Warp undone exactly | PSNR |
+|---|---|---|---|---|---|
+| 1.2 % | Cleaned only | 5,304 | – | – | – |
+| | Warp alone | 22 | 33 (worst 193) | 2,395 (worst 3,709) | 21.3 dB |
+| | `--scrub-prnu` | **22** (worst 30) | **21** (worst 35) | **24** (worst 30) | 24.8 dB |
+| 3 % | Cleaned only | 36,564 | – | – | – |
+| | Warp alone | 27 | 69 (worst 825) | 13,804 (worst 28,495) | 20.9 dB |
+| | `--scrub-prnu` | **23** (worst 33) | **20** (worst 30) | **22** (worst 273) | 24.2 dB |
+
+Median PCE over the seven scenes (worst in brackets where it matters); an unrelated control camera scored a median of 20–22 throughout. The one high value is the brick-wall texture at the very strong fingerprint.
+
+**What it costs and what this does not show.**
+
+* **Fine texture**: the pattern multiplies the picture, so texture kept exactly to the pixel is pattern kept. Dense fine texture (foliage, gravel, fabric) comes out slightly softer and grainier when viewed at 100 %; a lone bright or dark pixel fades into its surroundings, and the very tip of a pixel-sharp corner can round off by a pixel. At normal viewing sizes this is hard to see. Keeping half of each pixel's own detail where texture is dense was measured too: it left over half the pattern on one textured phone photo, so imgstrip does not do it.
+* **The warp**: lines can still wobble by a pixel or so at crossings of strong lines and in dense grids (brick, tiles, window frames), where the motion cannot vanish without leaving that area aligned; text can shift by up to about 4 px at 1 MP.
+* **Not an erasure**: a few photos stayed somewhat above the threshold for an attacker who undoes the warp exactly, and the regrain leaves the coarsest part of the pattern (wavelengths above about 8 px) alone. That part carried about 5 % of the match on the phone photo where it was measured; against anyone who cannot undo the warp, the warp covers it.
+* **Nothing here is a proof**: no tool can show that a fingerprint is gone from one file (there is nothing to compare it with), so `--check` does not report it and the report cannot give the file a seal for it. Treat it as a strong reduction, not as an erasure.
 
 ## Content Credentials (C2PA, optional)
 

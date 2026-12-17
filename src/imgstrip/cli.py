@@ -293,8 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
     proc.add_argument(
         "--scrub-prnu",
         action="store_true",
-        help="disrupt the camera sensor fingerprint (PRNU) with a smooth random warp "
-        "(moves pixels by a few pixels; cannot be combined with --jpeg-lossless, --jpeg-canonical or --scrub-dct)",
+        help="disrupt the camera sensor fingerprint (PRNU): replace the finest grain with fresh grain, then apply a "
+        "smooth random warp (moves pixels by a pixel or a few; cannot be combined with --jpeg-lossless, "
+        "--jpeg-canonical or --scrub-dct)",
     )
     proc.add_argument("--optimize", action="store_true", help="try extra compression strategies for PNG output")
     proc.add_argument(

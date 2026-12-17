@@ -32,8 +32,8 @@ def _blur(a: np.ndarray, sigma: float) -> np.ndarray:
     return np.fft.ifft2(np.fft.fft2(a) * np.exp(-2 * (np.pi * sigma) ** 2 * (kx**2 + ky**2))).real
 
 
-def fingerprint(seed: int) -> np.ndarray:
-    return np.random.default_rng(seed).normal(0.0, SIGMA_K, (H, W))
+def fingerprint(seed: int, sigma: float = SIGMA_K) -> np.ndarray:
+    return np.random.default_rng(seed).normal(0.0, sigma, (H, W))
 
 
 def shoot(k: np.ndarray, seed: int = 0) -> bytes:
@@ -104,6 +104,62 @@ def test_scrub_defeats_the_oracle_detector(fixed_warp, seed):
     result = strip_image(shoot(k, seed), Options(scrub_prnu=True))
     assert result.prnu_applied
     assert pce(result.data, k) < 60
+
+
+def _scrub_keeping_the_warp(data: bytes, monkeypatch, old: bool = False) -> tuple[bytes, prnu.Warp]:
+    """Scrub ``data`` and return the warp that was used, as an attacker who could reproduce it would have it.
+    ``old=True`` is the scrub before the regrain: the warp alone, at twice the amplitude."""
+    used = {}
+    plan = prnu.plan
+
+    def keep(*args, **kwargs):
+        used["warp"] = plan(*args, **kwargs)
+        return used["warp"]
+
+    monkeypatch.setattr(prnu, "plan", keep)
+    if old:
+        monkeypatch.setattr(prnu, "BASE_RMS", 3.5)
+        monkeypatch.setattr(prnu, "regrain_image", lambda im, grain, each=None: im)
+        monkeypatch.setattr(prnu, "regrain_array16", lambda arr, grain, each=None: arr)
+    return strip_image(data, Options(scrub_prnu=True)).data, used["warp"]
+
+
+def _undo(png: bytes, warp: prnu.Warp) -> bytes:
+    """The picture with the warp undone from its own mesh (to first order): the best any registration could do."""
+    inverse = []
+    for (x0, y0, x1, y1), quad in warp.mesh:
+        corners = (x0, y0, x0, y1, x1, y1, x1, y0)
+        inverse.append(((x0, y0, x1, y1), [2 * c - q for c, q in zip(corners, quad, strict=True)]))
+    im = decode(png)
+    buf = io.BytesIO()
+    im.transform(im.size, Image.Transform.MESH, inverse, Image.Resampling.BICUBIC).save(buf, "PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_undoing_the_warp_does_not_bring_the_fingerprint_back(fixed_warp, monkeypatch, seed):
+    # An attacker who registers the picture to another photo of the same scene undoes the warp.  With the warp alone
+    # that brought the whole pattern back; the regrain has taken it out of the pixels, so there is nothing to find.
+    k = fingerprint(1)
+    fixed_warp(seed)
+    data, warp = _scrub_keeping_the_warp(shoot(k, seed), monkeypatch)
+    assert pce(data, k) < 60 and pce(_undo(data, warp), k) < 60
+
+
+def test_the_warp_alone_is_undone_by_registration(fixed_warp, monkeypatch):
+    # Documents why the regrain exists: the old scrub, undone, gives the camera away as surely as no scrub at all.
+    k = fingerprint(1)
+    fixed_warp(0)
+    data, warp = _scrub_keeping_the_warp(shoot(k), monkeypatch, old=True)
+    assert pce(data, k) < 60 and pce(_undo(data, warp), k) > 1000
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_a_strong_fingerprint_is_defeated_too(fixed_warp, seed):
+    # Twice the strength used above.  The warp alone let some of these photos through (PCE up to 84).
+    k = fingerprint(1, 2 * SIGMA_K)
+    fixed_warp(seed)
+    assert pce(strip_image(shoot(k, seed), Options(scrub_prnu=True)).data, k) < 60
 
 
 def test_a_rigid_shift_is_not_enough():
@@ -203,7 +259,7 @@ def test_edges_slide_instead_of_bending(kind, bound):
         mean[project] = np.mean([r.mean() for r in runs])
         if project:
             assert max(r.max() for r in runs) < 2.5 * bound
-    assert mean[False] > 1.5  # unprotected, the line wanders by whole pixels
+    assert mean[False] > 0.5 * prnu.BASE_RMS  # unprotected, the line wanders by a pixel or more
     assert mean[True] < bound * 0.5 and mean[True] < mean[False] / 4  # an isolated edge stays where it was
 
 
@@ -212,6 +268,133 @@ def test_edge_statistic_is_lower_when_projecting():
     free = prnu.plan(320, 320, luma, np.random.default_rng(1), project=False)
     proj = prnu.plan(320, 320, luma, np.random.default_rng(1), project=True)
     assert free.edge_shift > 0 and proj.edge_shift < 0.4 * free.edge_shift
+
+
+# --------------------------------------------------------------------------
+# The regrain
+# --------------------------------------------------------------------------
+
+
+def _grain(width: int, seed: int = 0) -> prnu.Grain:
+    return prnu.Grain(width, np.random.default_rng(seed))
+
+
+def _noisy_scene(w: int = 400, h: int = 300, seed: int = 0):
+    """A clean scene with smooth shading and hard edges, and the same scene with camera-like noise."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+    clean = 128 + 90 * np.sin(x / 40) * np.cos(y / 55)
+    clean[100:200, 150:250] = 220
+    clean[125:175, 175:225] = 30
+    noise = np.random.default_rng(seed).normal(0.0, 1.0, clean.shape) * np.sqrt(0.5 + 0.02 * clean)
+    return clean, noise, np.clip(np.rint(clean + noise), 0, 255).astype(np.uint8)
+
+
+def test_the_regrain_replaces_the_noise_and_keeps_the_picture():
+    clean, noise, noisy = _noisy_scene()
+    out = np.asarray(prnu.regrain_image(Image.fromarray(noisy, "L"), _grain(400)), dtype=np.float64)
+    change = out - clean
+    # The tip of a pixel-sharp corner cannot be told from its neighbours (the prediction never looks at the pixel
+    # itself), so it may round off by a pixel; everywhere else ...
+    corners = [(100, 150), (100, 249), (199, 150), (199, 249), (125, 175), (125, 224), (174, 175), (174, 224)]
+    near = np.zeros(clean.shape, bool)
+    for y, x in corners:
+        near[y - 1 : y + 2, x - 1 : x + 2] = True
+    assert abs(np.corrcoef(change.ravel(), noise.ravel())[0, 1]) < 0.1  # the camera's own noise is gone ...
+    assert 0.8 < change[~near].std() / noise[~near].std() < 1.25  # ... and grain of the same strength is in its place
+    # The picture itself, edges included, is where it was: averaged over 10 x 10 pixels the output matches the clean
+    # scene to a quarter of a grey level.  (The camera's noise moved those averages by up to 0.7, and the fresh grain
+    # does the same; the old smooth-part regrain shifted the square's corners by 1.7.)  A 10 x 10 box holding a
+    # corner moves by at most what one rounded-off pixel brings.
+    blurred = [
+        np.asarray(Image.fromarray(a.astype(np.float32), "F").resize((40, 30), Image.Resampling.BOX))
+        for a in (out, clean)
+    ]
+    error = blurred[0].astype(np.float64) - blurred[1]
+    at_corner = np.zeros(error.shape, bool)
+    for y, x in corners:
+        at_corner[y // 10, x // 10] = True
+    assert np.sqrt((error[~at_corner] ** 2).mean()) < 0.3
+    assert np.abs(error[~at_corner]).max() < 1.3
+    assert np.abs(error[at_corner]).max() < 2.55 + 1.3
+
+
+def test_the_regrain_leaves_a_picture_without_grain_alone():
+    for mode, value in [("L", 128), ("RGB", (10, 200, 77)), ("RGBA", (5, 6, 7, 255)), ("CMYK", (1, 2, 3, 4))]:
+        im = Image.new(mode, (300, 200), value)
+        assert prnu.regrain_image(im, _grain(300)).tobytes() == im.tobytes()
+    flat16 = np.full((120, 160, 3), 40001, np.uint16)
+    assert np.array_equal(prnu.regrain_array16(flat16, _grain(160)), flat16)
+
+
+def test_texture_does_not_pass_for_noise():
+    # A ramp through every brightness with camera noise of 2 grey levels, and below it, filling most of the mid
+    # greys, fine texture as foliage makes it: noise-like at the finest scales, but its strength varies from place to
+    # place.  Taking the median of the noise-like blocks read those bands as noise of 11 levels, and the regrain
+    # then swapped the texture for grain; the measured level must stay the camera's.
+    rng = np.random.default_rng(0)
+    h, w = 480, 640
+    img = np.broadcast_to(15 + 225 * np.arange(w) / w, (h, w)).copy()
+    envelope = Image.fromarray(rng.random((h // 16, w // 16)).astype(np.float32), "F").resize(
+        (w, h), Image.Resampling.BICUBIC
+    )
+    strength = 4 + 14 * np.clip(np.asarray(envelope, np.float64), 0, 1)
+    img[120:] = 128 + strength[120:] * rng.normal(0, 1, (h - 120, w))
+    level = prnu._NoiseLevel(255.0)
+    level.add((img + rng.normal(0, 2.0, img.shape)).astype(np.float32), 0, h)
+    sigma = level.curve()[1]
+    assert np.all((sigma[1:] > 1.6) & (sigma[1:] < 2.5))
+
+
+def test_strips_give_the_same_grain_as_the_whole_picture(monkeypatch):
+    rgb = fixtures.photo(300, 230, 3)
+    wide16 = (rgb.astype(np.uint16) * 257 + np.random.default_rng(0).integers(0, 257, rgb.shape)).astype(np.uint16)
+    whole = (
+        np.asarray(prnu.regrain_image(Image.fromarray(rgb), _grain(300))),
+        prnu.regrain_array16(wide16, _grain(300)),
+    )
+    for rows in (41, 64, 7):
+        monkeypatch.setattr(prnu, "STRIP_PIXELS", 300 * rows)
+        assert np.array_equal(np.asarray(prnu.regrain_image(Image.fromarray(rgb), _grain(300))), whole[0])
+        assert np.array_equal(prnu.regrain_array16(wide16, _grain(300)), whole[1])
+
+
+def test_the_regrain_is_random_but_reproducible_from_its_seed():
+    im = Image.fromarray(fixtures.photo(200, 150))
+    a = prnu.regrain_image(im, _grain(200, 1)).tobytes()
+    assert a == prnu.regrain_image(im, _grain(200, 1)).tobytes()
+    assert a != prnu.regrain_image(im, _grain(200, 2)).tobytes()
+
+
+def test_the_regrain_keeps_alpha_and_does_not_mix_in_clear_colour():
+    arr = np.zeros((120, 160, 4), np.uint8)
+    arr[..., :3] = (240, 200, 60)
+    arr[..., 3] = np.linspace(0, 255, 160, dtype=np.uint8)[None, :]
+    arr[..., :3][arr[..., 3] == 0] = 0
+    out = np.asarray(prnu.regrain_image(Image.fromarray(arr, "RGBA"), _grain(160))).astype(int)
+    assert np.array_equal(out[..., 3], arr[..., 3])
+    # What a viewer sees (colour times alpha) stays within the grain; a mix with the zeroed colour of the clear
+    # column would darken the faint pixels beside it by far more.
+    seen = out[..., :3] * out[..., 3:] / 255.0
+    expected = np.array([240, 200, 60]) * arr[..., 3:] / 255.0
+    assert np.abs(seen - expected).max() <= 2
+
+
+def test_the_16bit_regrain_works_at_full_precision():
+    clean, noise, _ = _noisy_scene(seed=1)
+    arr = np.clip(np.rint((clean + noise) * 257), 0, 65535).astype(np.uint16)[..., None]
+    out = prnu.regrain_array16(arr, _grain(400))
+    assert out.dtype == np.uint16 and out.shape == arr.shape
+    assert (out % 257 != 0).mean() > 0.9
+    change = out[..., 0] / 257.0 - clean
+    assert abs(np.corrcoef(change.ravel(), noise.ravel())[0, 1]) < 0.1
+
+
+def test_the_grain_is_the_same_for_every_range_of_rows():
+    g = _grain(50)
+    whole = g.rows(0, 300)
+    assert whole.shape == (300, 50) and whole.dtype == np.float32
+    assert np.array_equal(np.concatenate([g.rows(0, 70), g.rows(70, 129), g.rows(129, 300)]), whole)
+    assert abs(float(whole.std()) - 1.0) < 0.05
 
 
 # --------------------------------------------------------------------------
