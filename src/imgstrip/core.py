@@ -1551,8 +1551,9 @@ class _Job:
 
         The new bit is worked out from the pair values ``x >> 1`` around each sample (``_lsb_from_pairs``) and never
         from the sample's own low bit, so two pictures that differ only in their low bits come out identical: whatever
-        was kept in them is gone.  (Alpha that is exactly fully clear or fully opaque is kept as it was, so a message
-        written as 255 against 254 over solid areas is not covered: that is ``Options.scrub_alpha``.)  Pictures are done
+        was kept in them is gone.  (Alpha that is exactly fully clear or fully opaque is kept as it was.  A 254 among
+        solid pixels leans to 255, but a message written as 0 against 1 over clear areas, or as 255 against 253 over
+        solid ones, is not covered: that is ``Options.scrub_alpha``.)  Pictures are done
         strip by strip with one row of neighbours on each side; the pair
         values are never changed, so a row that an earlier strip already rewrote is still a faithful neighbour and the
         result is the same as doing the whole picture at once.
@@ -1622,7 +1623,8 @@ class _Job:
         """Close the transparency channel as a hiding place (``Options.scrub_alpha``).
 
         The LSB scrub keeps alpha 0 and 255 exactly (they are what a viewer shows as "gone" and "solid"), which leaves
-        a channel: a message written as 255-versus-254 or 0-versus-1 over a picture's solid or clear areas survives it.
+        a channel: a message written as 0-versus-1 over a picture's clear areas survives it, and so does one written as
+        255-versus-253 over its solid areas (a 254 among solid pixels leans to 255 there, so 255-versus-254 does not).
         Here alpha within the tolerance of fully opaque becomes exactly opaque, alpha within it of fully clear becomes
         exactly clear (and its colour is dropped, as under any clear pixel), and the lowest bit of every partly
         transparent pixel is randomised.  Colour is not touched, so this is separate from the colour-sample scrub.

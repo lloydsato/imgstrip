@@ -262,7 +262,7 @@ An animation is tested frame by frame (up to 100 megapixels in all; the report s
 
 ## Hidden data in the transparency channel (`--scrub-alpha`)
 
-The alpha channel of a PNG, WebP, GIF, TIFF or AVIF is a second picture that viewers never show as such, and `--scrub-lsb` deliberately keeps its two extreme values, 0 (invisible) and 255 (solid), exactly. A message written as 255-versus-254 over the solid parts of a picture, or 0-versus-1 over its clear parts, therefore passes through `--scrub-lsb` in whole or in large part. `--scrub-alpha` closes that, and is **off unless you ask**:
+The alpha channel of a PNG, WebP, GIF, TIFF or AVIF is a second picture that viewers never show as such, and `--scrub-lsb` deliberately keeps its two extreme values, 0 (invisible) and 255 (solid), exactly. A message written as 0-versus-1 over the clear parts of a picture, or as 255-versus-253 over its solid parts, therefore passes through `--scrub-lsb`. (255-versus-254 over solid parts no longer does: 254 and 255 differ only in the low bit, and a 254 whose neighbours are all 254 or 255 becomes 255. Only a 254 next to alpha 252 or 253 is left as it is.) `--scrub-alpha` closes all of these, and is **off unless you ask**:
 
 1. alpha within the tolerance of fully opaque (255 down to 255 minus the tolerance) is set to exactly 255;
 2. alpha within the tolerance of fully clear (0 up to the tolerance) is set to exactly 0, and the colour under it is dropped, as under any clear pixel;

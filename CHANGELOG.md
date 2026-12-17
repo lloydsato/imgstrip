@@ -20,6 +20,10 @@ tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `
   `--deep` flagged none of the cleaned files (random bits: all of them); files were 0.98 times the size of the clean
   original (random bits: 6.45 times), and PSNR against it rose from 51.1 to 53.7 dB. The output no longer depends on
   chance, so the same input always gives the same file.
+- **`--scrub-lsb` on its own now evens out a 255-versus-254 message in the alpha channel of solid areas.** 254 and 255
+  differ only in the low bit, and a 254 among solid pixels now becomes 255 (with random bits half of them stayed 254,
+  so about three quarters of such a message could still be read). Alpha 0 and 255 are still kept exactly, so 0-versus-1
+  over clear areas, or a wider difference such as 255-versus-253, still needs `--scrub-alpha`.
 
 ### Fixed
 
