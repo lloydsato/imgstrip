@@ -57,7 +57,16 @@ except ImportError:  # Windows
 from .. import __version__
 from .. import credentials, record, stego
 from ..cli import RAW_EXTENSIONS, output_extension
-from ..core import EXTENSIONS, OUTPUT_FORMATS, Options, StripError, heif_available, inspect_isolated, strip_image
+from ..core import (
+    EXTENSIONS,
+    OUTPUT_FORMATS,
+    Options,
+    StripError,
+    heif_available,
+    inspect_isolated,
+    set_trial_threads,
+    strip_image,
+)
 from ..fileio import write_new
 from ..inspect import HIDDEN, METADATA, Finding
 
@@ -89,6 +98,18 @@ CSP = (
 )
 _ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # controls, bidirectional overrides
+
+
+def job_slots(cpus: int | None = None) -> tuple[int, int]:
+    """(jobs that may run at once, threads each may use) on a computer with ``cpus`` cores (default: this one's).
+
+    Jobs run side by side, one per slot, and inside a job --scrub-prnu regrains strips and --optimize tries its
+    strategies on several threads (core.set_trial_threads).  The threads are shared out among the slots, so that full
+    slots keep the cores busy without asking for more threads than there are cores (and each regrain thread holds a
+    strip's working memory, about 100 to 200 MB)."""
+    cpus = max(1, cpus or os.cpu_count() or 2)
+    slots = max(1, min(4, cpus // 2))
+    return slots, max(1, min(4, cpus // slots))
 
 
 class ApiError(Exception):
@@ -296,7 +317,7 @@ class Session:
         self._lock = threading.Lock()
         self._last_zip: dict[str, str] = {}  # the one ZIP held per kind (images, records)
         self._retired: set[str] = set()
-        self.jobs = threading.BoundedSemaphore(max(1, min(4, (os.cpu_count() or 2) // 2)))
+        self.jobs = threading.BoundedSemaphore(job_slots()[0])
         # Content Credentials.  The signing key lives here, in memory only: it is never written to
         # disk, never logged and never sent back to the page.  Receipts hold the secrets that open
         # each source commitment and are likewise kept in memory until the user downloads them.
@@ -1778,6 +1799,7 @@ def main(argv: list[str] | None = None) -> int:
     sandbox.announce_degraded()
     sandbox.prestart(2)  # the page scans two files at a time: their sandboxes start before the first is dropped
     sweep_stale_sessions()
+    set_trial_threads(job_slots()[1])  # the cores are shared among the job slots, not given to each
     httpd, session = make_server(args.port)
     httpd.any_user = args.any_user
     if args.c2pa_cert or args.c2pa_key or args.c2pa_passphrase_file or args.c2pa_trust_anchors:

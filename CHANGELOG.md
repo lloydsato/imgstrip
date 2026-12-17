@@ -3,6 +3,15 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## Unreleased
+
+### Fixed
+
+- **The web app no longer runs more threads than the computer has cores.** It cleans up to four files at once (half
+  the cores), and each could regrain `--scrub-prnu` strips or try `--optimize` strategies on up to four threads, so
+  eight cores could get sixteen threads, each regrain thread with its own strip in memory. The threads are now shared
+  out among the files: two each on eight cores, four each from sixteen. Results are byte for byte the same.
+
 ## [2.2.0]
 
 Two of the optional scrubs do more for less: `--scrub-prnu` now takes the camera's sensor fingerprint out of the
