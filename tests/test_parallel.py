@@ -193,6 +193,41 @@ def test_the_peak_is_estimated_from_the_largest_files_headers(tmp_path):
     assert cli._peak_estimate([cli.Task(str(tmp_path / "gone.png"), tmp_path)], 150_000_000) is None
 
 
+def test_the_peak_estimate_counts_the_sensor_fingerprint_scrub(tmp_path):
+    """--scrub-prnu regrains a strip at a time, which holds the strip's working memory whatever the picture's size,
+    and a 16-bit picture needs about twice as much per pixel as plain cleaning (scripts/memory_table.py)."""
+    eight = tmp_path / "eight.png"
+    eight.write_bytes(_png_header(4_000, 3_000))
+    deep = tmp_path / "deep.png"
+    deep.write_bytes(_png_header(4_000, 3_000, depth=16))
+    rates = {
+        eight: (cli.PEAK_BYTES_PER_PIXEL, cli.PEAK_BYTES_PER_PIXEL),
+        deep: (cli.PEAK_BYTES_PER_PIXEL_16BIT, cli.PEAK_BYTES_PER_PIXEL_16BIT_PRNU),
+    }
+    for path, (plain, prnu) in rates.items():
+        task = [cli.Task(str(path), tmp_path)]
+        assert cli._peak_estimate(task, 150_000_000) == 12_000_000 * plain
+        assert cli._peak_estimate(task, 150_000_000, scrub_prnu=True) == 12_000_000 * prnu + cli.PRNU_STRIP_BYTES
+    # Above what was measured with --scrub-prnu, one strip at a time (docs/REFERENCE.md, Memory): bytes per pixel
+    # of the larger process at 6 and 24 megapixels (5,964,288 and 23,981,440 pixels).
+    for pixels, measured, rate in [
+        (5_964_288, 40.0, cli.PEAK_BYTES_PER_PIXEL),  # 8-bit PNG
+        (23_981_440, 14.9, cli.PEAK_BYTES_PER_PIXEL),  # JPEG
+        (5_964_288, 77.6, cli.PEAK_BYTES_PER_PIXEL_16BIT_PRNU),  # 16-bit RGBA PNG
+        (23_981_440, 66.0, cli.PEAK_BYTES_PER_PIXEL_16BIT_PRNU),
+    ]:
+        assert pixels * rate + cli.PRNU_STRIP_BYTES > pixels * measured * 1.1
+
+
+def test_a_batch_sizes_its_workers_for_the_options_it_runs_with(batch, tmp_path, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(cli, "_peak_estimate", lambda tasks, max_pixels, scrub_prnu=False: seen.append(scrub_prnu))
+    monkeypatch.setattr(cli, "_worker_count", lambda requested, tasks, per_job=None: 1)  # no pool to start
+    _run(batch, tmp_path / "plain", capsys, "-n")
+    _run(batch, tmp_path / "prnu", capsys, "-n", "--scrub-prnu")
+    assert seen == [False, True]
+
+
 def test_the_default_pixel_limit_is_150_megapixels():
     from imgstrip.core import DEFAULT_MAX_PIXELS
 

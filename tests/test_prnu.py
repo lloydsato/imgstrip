@@ -9,13 +9,14 @@ peak-to-correlation energy (PCE); 60 is the usual threshold for "same camera".
 
 import io
 import json
+import threading
 
 import numpy as np
 import pytest
 from conftest import decode
 from PIL import Image, ImageDraw
 
-from imgstrip import Options, StripError, fixtures, prnu, strip_image
+from imgstrip import Options, StripError, core, fixtures, prnu, strip_image
 from imgstrip.cli import main
 
 # --------------------------------------------------------------------------
@@ -356,6 +357,34 @@ def test_strips_give_the_same_grain_as_the_whole_picture(monkeypatch):
         monkeypatch.setattr(prnu, "STRIP_PIXELS", 300 * rows)
         assert np.array_equal(np.asarray(prnu.regrain_image(Image.fromarray(rgb), _grain(300))), whole[0])
         assert np.array_equal(prnu.regrain_array16(wide16, _grain(300)), whole[1])
+
+
+def test_strips_regrained_side_by_side_give_the_same_picture(monkeypatch):
+    """The engine regrains strips on several threads at once (core._each).  A picture under a megapixel is one strip,
+    so the engine's own tests never do that: small strips make it, and the result must not depend on it."""
+    rgb = fixtures.photo(300, 230, 3)
+    wide16 = (rgb.astype(np.uint16) * 257 + np.random.default_rng(0).integers(0, 257, rgb.shape)).astype(np.uint16)
+    whole = (
+        np.asarray(prnu.regrain_image(Image.fromarray(rgb), _grain(300))),
+        prnu.regrain_array16(wide16, _grain(300)),
+    )
+    monkeypatch.setattr(prnu, "STRIP_PIXELS", 300 * 41)  # five strips
+    monkeypatch.setattr(core, "_trial_threads", 4)
+    threads = set()
+
+    def each(work, items):
+        assert len(items) == 5
+
+        def tracked(item):
+            threads.add(threading.get_ident())
+            return work(item)
+
+        return core._each(tracked, items)
+
+    for _ in range(3):
+        assert np.array_equal(np.asarray(prnu.regrain_image(Image.fromarray(rgb), _grain(300), each)), whole[0])
+        assert np.array_equal(prnu.regrain_array16(wide16, _grain(300), each), whole[1])
+    assert len(threads) > 1
 
 
 def test_the_regrain_is_random_but_reproducible_from_its_seed():

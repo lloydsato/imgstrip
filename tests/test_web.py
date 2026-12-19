@@ -1077,6 +1077,43 @@ def test_a_request_waiting_for_a_slot_has_not_had_its_body_read(app, monkeypatch
     assert reads == [1] and result["r"][0].status == 200
 
 
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4, 5, 6, 8, 12, 16, 64])
+def test_the_job_slots_share_the_cores_instead_of_each_taking_them_all(cpus):
+    """Jobs run side by side, and inside one --scrub-prnu regrains strips (and --optimize tries strategies) on several
+    threads.  Full slots must not ask for more threads than there are cores (8 cores used to get 4 slots of 4), yet
+    should keep more than half of them busy."""
+    slots, threads = web.job_slots(cpus)
+    assert 1 <= slots <= 4 and 1 <= threads <= 4
+    assert min(cpus, 16) // 2 < slots * threads <= cpus
+
+
+def test_the_app_gives_each_job_its_share_of_the_cores(monkeypatch):
+    from imgstrip import sandbox
+
+    class Started(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Started
+
+    calls = []
+    monkeypatch.setattr(web, "job_slots", lambda cpus=None: (3, 2))
+    monkeypatch.setattr(web, "set_trial_threads", calls.append)
+    for name in ("harden_process", "announce_degraded", "prestart"):
+        monkeypatch.setattr(sandbox, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(web, "sweep_stale_sessions", lambda: None)
+    monkeypatch.setattr(web, "make_server", stop)  # the threads are set before the server starts
+    with pytest.raises(Started):
+        web.main(["--no-browser", "--port", "0"])
+    assert calls == [2]
+    session = web.Session()  # and the slots it shares them among are the session's
+    try:
+        assert all(session.jobs.acquire(blocking=False) for _ in range(3))
+        assert not session.jobs.acquire(blocking=False)
+    finally:
+        session.close()
+
+
 def test_an_upload_that_crawls_is_cut_off(app, monkeypatch):
     monkeypatch.setattr(web, "UPLOAD_GRACE", -100)  # the allowance is already used up
     big = b"\xff\xd8" + os.urandom(2 << 20)

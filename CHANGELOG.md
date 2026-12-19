@@ -3,6 +3,28 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## Unreleased
+
+### Fixed
+
+- **A batch with `--scrub-prnu` now sizes its workers for the memory the scrub needs.** The regrain 2.2.0 added holds
+  100 to 200 MB for each strip it works on, whatever the size of the picture, and a 16-bit RGBA picture peaked at 66 to
+  78 bytes per pixel where plain cleaning needs 33 to 42. The automatic worker count of a batch (`-j` not given) still
+  assumed plain cleaning, so on a computer short of memory it could start more workers than fit: at 6 megapixels an
+  8-bit picture needed about 230 MB where 70 MB was assumed. With `--scrub-prnu` it now allows 256 MiB more per worker,
+  and 68 bytes per pixel instead of 44 for 16-bit PNG and for TIFF. The figures, measured with the new
+  `scripts/memory_table.py --scrub-prnu`, are in the reference's Memory section.
+- **The web app no longer runs more threads than the computer has cores.** It cleans up to four files at once (half
+  the cores), and each could regrain `--scrub-prnu` strips or try `--optimize` strategies on up to four threads, so
+  eight cores could get sixteen threads, each regrain thread with its own strip in memory. The threads are now shared
+  out among the files: two each on eight cores, four each from sixteen. Results are byte for byte the same.
+
+### Documentation
+
+- The Memory section of the reference is measured again on Pillow 13.0 (it named Pillow 12.3, which imgstrip no longer
+  supports) and has a table for `--scrub-prnu`, and the regrain's description says how much memory each strip it
+  works on holds. The test count reads about 3,100 (was about 2,000).
+
 ## [2.2.0]
 
 Two of the optional scrubs do more for less: `--scrub-prnu` now takes the camera's sensor fingerprint out of the
