@@ -174,6 +174,47 @@ def test_gif_without_loop_extension_plays_once():
     assert Image.open(io.BytesIO(result.data)).n_frames == 3
 
 
+@pytest.mark.parametrize(
+    "src, loop, plays",
+    [("GIF", None, 1), ("GIF", 0, 0), ("GIF", 3, 4), ("PNG", 1, 1), ("PNG", 4, 4), ("PNG", 0, 0), ("WEBP", 2, 2)],
+)
+def test_converting_an_animation_keeps_how_often_it_plays(src, loop, plays):
+    """A GIF's loop count counts repeats after the first play (and a GIF without one plays once); APNG and WebP count
+    every play.  Converting keeps the number of plays, and ``kept`` says what the output stores."""
+    frames = [Image.new("RGB", (8, 8), (i * 80, 0, 0)) for i in range(3)]
+    kw = {"loop": loop} if loop is not None else {}
+    if src == "WEBP":
+        kw["lossless"] = True
+    buf = io.BytesIO()
+    frames[0].save(buf, src, save_all=True, append_images=frames[1:], duration=50, **kw)
+    stores = {"GIF": 0 if plays == 0 else None if plays == 1 else plays - 1, "PNG": plays, "WEBP": plays}
+    for out, want in stores.items():
+        result = strip_image(buf.getvalue(), Options(format=out))
+        assert Image.open(io.BytesIO(result.data)).info.get("loop") == want == result.kept["loop"], (out, result.kept)
+        assert (b"NETSCAPE" in result.data) == (out == "GIF" and want is not None)
+
+
+def test_avif_output_says_it_repeats_forever():
+    frames = [Image.new("RGB", (8, 8), (i * 80, 0, 0)) for i in range(3)]
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=50)  # no loop extension: plays once
+    result = strip_image(buf.getvalue(), Options(format="avif"))
+    assert result.kept["loop"] == 0
+    assert any("AVIF output always repeats forever; the input played once" in w for w in result.warnings)
+    # and an AVIF sequence, which repeats forever, stays an animation that repeats forever
+    back = strip_image(result.data, Options(format="gif"))
+    assert back.kept["loop"] == 0 and Image.open(io.BytesIO(back.data)).info.get("loop") == 0
+
+
+def test_gif_output_reports_the_durations_it_stores():
+    """GIF stores tens of milliseconds: kept durations are the rounded ones the file holds."""
+    frames = [Image.new("RGB", (8, 8), (i * 80, 0, 0)) for i in range(3)]
+    buf = io.BytesIO()
+    frames[0].save(buf, "PNG", save_all=True, append_images=frames[1:], duration=[15, 33, 7], loop=0)
+    result = strip_image(buf.getvalue(), Options(format="gif"))
+    assert result.kept["durations"] == [20, 30, 10] == _durations(Image.open(io.BytesIO(result.data)))
+
+
 def test_gif_frames_with_many_palettes_stay_exact():
     """Each frame uses its own 200-colour local palette; the composite has >256 colours."""
     rng = np.random.default_rng(5)
@@ -526,6 +567,78 @@ def test_16bit_orientation_uses_numpy_path():
         want = np.asarray(Image.fromarray(arr8).transpose(_TRANSPOSE[o]))
         assert np.array_equal(_TRANSPOSE_NP[o](arr8), want), o
     del codecs
+
+
+def _tiff16_rgb(arr: np.ndarray, orientation: int) -> bytes:
+    """An uncompressed little-endian 16-bit RGB TIFF of ``arr`` (H, W, 3) with an Orientation tag."""
+    import struct
+
+    h, w, _ = arr.shape
+    pixels = arr.astype("<u2").tobytes()
+    count = 10
+    bps_at = 8 + 2 + 12 * count + 4
+    data_at = bps_at + 6
+    short = lambda tag, value: struct.pack("<HHIHH", tag, 3, 1, value, 0)
+    long = lambda tag, value: struct.pack("<HHII", tag, 4, 1, value)
+    entries = [
+        short(256, w), short(257, h), struct.pack("<HHII", 258, 3, 3, bps_at), short(259, 1), short(262, 2),
+        long(273, data_at), short(274, orientation), short(277, 3), short(278, h), long(279, len(pixels)),
+    ]  # fmt: skip
+    assert len(entries) == count
+    ifd = struct.pack("<H", count) + b"".join(entries) + b"\x00\x00\x00\x00"
+    return b"II*\x00" + struct.pack("<I", 8) + ifd + struct.pack("<3H", 16, 16, 16) + pixels
+
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_tiff_orientation_is_applied_once(orientation):
+    """Pillow turns a TIFF page as its Orientation tag says while it loads it; imgstrip undoes that turn and applies the
+    orientation itself, so it is applied exactly once (and, with --no-auto-orient, not at all)."""
+    from imgstrip.core import _TRANSPOSE, canonical_frames
+
+    stored = Image.fromarray(fixtures.photo(60, 40))
+    buf = io.BytesIO()
+    stored.save(buf, "TIFF", tiffinfo={274: orientation})
+    shown = stored.transpose(_TRANSPOSE[orientation]) if orientation != 1 else stored
+    result = strip_image(buf.getvalue())
+    assert np.array_equal(np.asarray(decode(result.data).convert("RGB")), np.asarray(shown))
+    assert any("orientation" in a for a in result.actions) == (orientation != 1)
+    kept = strip_image(buf.getvalue(), Options(auto_orient=False))
+    assert np.array_equal(np.asarray(decode(kept.data).convert("RGB")), np.asarray(stored))
+    # The comparison behind Content Credentials applies no orientation, for TIFF as for every other format.
+    assert canonical_frames(buf.getvalue(), sandboxed=False)[0].shape[:2] == (40, 60)
+
+
+@pytest.mark.parametrize("orientation", [2, 3, 6, 8])
+def test_16bit_tiff_orientation_is_applied_once(orientation):
+    from imgstrip import codecs
+    from imgstrip.core import _TRANSPOSE_NP, canonical_frames
+
+    arr = np.random.default_rng(orientation).integers(0, 65536, (5, 7, 3), dtype=np.uint16)
+    data = _tiff16_rgb(arr, orientation)
+    result = strip_image(data)
+    assert "decoded at full 16-bit precision" in result.actions
+    got = codecs.decode_16bit(lambda: Image.open(io.BytesIO(result.data)), 0, "RGB")
+    assert np.array_equal(got, _TRANSPOSE_NP[orientation](arr))
+    assert np.array_equal(canonical_frames(data, sandboxed=False)[0], arr)
+    # 16-bit grey goes through Pillow's own I;16 decode instead
+    grey = Image.frombytes("I;16", (7, 5), arr[..., 0].astype("<u2").tobytes())
+    buf = io.BytesIO()
+    grey.save(buf, "TIFF", tiffinfo={274: orientation})
+    got = np.asarray(decode(strip_image(buf.getvalue()).data)).astype(np.uint16)
+    assert np.array_equal(got, _TRANSPOSE_NP[orientation](arr[..., 0]))
+
+
+def test_tiff_pages_are_each_turned_once():
+    from imgstrip.core import _TRANSPOSE
+
+    pages = [Image.fromarray(fixtures.photo(30, 20)), Image.fromarray(255 - fixtures.photo(30, 20))]
+    buf = io.BytesIO()
+    pages[0].save(buf, "TIFF", save_all=True, append_images=pages[1:], tiffinfo={274: 6})
+    out = Image.open(io.BytesIO(strip_image(buf.getvalue()).data))
+    assert out.n_frames == 2
+    for i, page in enumerate(pages):
+        out.seek(i)
+        assert np.array_equal(np.asarray(out.convert("RGB")), np.asarray(page.transpose(_TRANSPOSE[6]))), i
 
 
 def test_wrong_extension_detected_by_content(tmp_path):
