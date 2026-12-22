@@ -179,7 +179,7 @@ The default mode's guarantee is non-interference up to an equivalence relation: 
 |---|---|---|---|
 | Output format | No `--format` | 3 bits per file | `--format` |
 | Chroma subsampling (4:4:4, 4:2:2, 4:2:0) | JPEG to JPEG; AVIF or HEIF output from AVIF, HEIF, JPEG or WebP | 1.6 bits | Convert to a format that does not take it from the input |
-| Lossless or lossy | WebP output (lossless input stays lossless) | 1 bit | `--format` to another format |
+| Lossless or lossy | WebP output (lossless input stays lossless: only a JPEG, AVIF, HEIF or lossy WebP input gives lossy WebP) | 1 bit | `--format` to another format |
 | CMYK | JPEG and TIFF keep a CMYK picture in CMYK | 1 bit | `--format png` (converted to RGB) |
 | 16 bits per sample | PNG and TIFF keep 16-bit samples, even when 8 bits would hold them | 1 bit | `--format jpeg` or another 8-bit format |
 | A rebuilt colour profile | `--icc sanitize` only: the colour space, from the input's profile | the profile's colorimetric data | The default `--icc convert` |
@@ -190,7 +190,7 @@ The default mode's guarantee is non-interference up to an equivalence relation: 
 Normalised since 1.2.5, so that they no longer carry anything:
 
 * **The colour model follows the pixels, in every format.** An alpha channel is kept only if some pixel is not fully opaque, grey pixels are stored as grey wherever the format has a grey model (PNG, TIFF, BMP, JPEG), and a picture of 256 colours or fewer is stored with a canonical palette in PNG, TIFF and BMP (the pages of a multi-page TIFF share the model of the animation or file they come from). Up to 1.2.4 TIFF, BMP and JPEG kept the input's model, so a grey picture stored as RGB, an opaque alpha channel or a palette made a different output, a channel of 1 to 2 bits per file.
-* **Durations** are whole, non-negative milliseconds, and **loop counts** a whole number from 0 to 65535, however the input stored them (an APNG's delay of 1001/10000 s is 100 ms).
+* **Durations** are whole, non-negative milliseconds, and **loop counts** a whole number from 0 to 65535, however the input stored them (an APNG's delay of 1001/10000 s is 100 ms). Converting keeps how many times an animation plays, in each format's own terms: a GIF's loop count is the number of repeats after the first play (a GIF without one plays once), while an APNG or WebP counts every play, so a GIF with a loop count of 3 becomes an APNG or WebP that plays 4 times. Pillow's AVIF encoder writes sequences that repeat forever (imgstrip warns when the input played a set number of times), and an AVIF input counts as repeating forever. `kept` reports the values the output stores.
 
 The JPEG modes keep more by design, and say so (`kept` names it): `--jpeg-lossless` the compressed data bit for bit, `--jpeg-canonical` the quantised coefficients, `--scrub-dct` the scrubbed coefficients, and all three a non-default orientation as a one-tag EXIF block. Their outputs are not covered by the relation above; see [JPEG DCT steganography](#jpeg-dct-steganography---scrub-dct).
 

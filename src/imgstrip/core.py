@@ -90,6 +90,10 @@ EXTENSIONS = {
     "HEIF": (".heic", ".heif", ".hif"),
 }
 DEFAULT_QUALITY = {"JPEG": 95, "WEBP": 95, "AVIF": 90, "HEIF": 90}
+# Inputs whose pictures came out of a lossy codec.  WebP output of anything else (PNG, GIF, BMP, TIFF, and the formats
+# that are written as PNG by default: TGA, ICO, QOI, PPM, PCX, SGI, PSD, ...) is lossless, as its input was; a lossy
+# WebP input stays lossy and a lossless one lossless.
+LOSSY_INPUTS = frozenset({"JPEG", "AVIF", "HEIF"})
 ANIMATED_FORMATS = {"GIF", "PNG", "WEBP", "AVIF", "TIFF"}
 ICC_CAPABLE = {"JPEG", "PNG", "WEBP", "TIFF", "AVIF", "HEIF"}
 
@@ -120,6 +124,37 @@ _ORIENT_TEXT = {
     7: "transversed",
     8: "rotated 90° counter-clockwise",
 }
+# The orientation whose turn undoes each orientation's (the others undo themselves).
+_UNDO = {6: 8, 8: 6}
+# Pillow's own lookup of an Orientation value: by equality and hash, so a 6.0 turns a picture as a 6 does.
+_PILLOW_ORIENTATION = {o: o for o in _TRANSPOSE}
+
+
+def _decoder_orientation(im: Image.Image) -> int:
+    """The orientation Pillow applies to the current frame of ``im`` while it loads it (1: none).
+
+    Pillow 13 turns a TIFF page as its Orientation tag says when it loads the page, and then deletes the tag.  imgstrip
+    applies orientation itself, once, after the decode (and with --no-auto-orient not at all), so that turn is undone
+    as soon as the page is loaded (``_undo_decoder_turn``): every decoded frame then holds its pixels in the order the
+    file stores them, whatever the format.  Call this before the frame is loaded; it reads the tag the way Pillow's
+    ``ImageOps.exif_transpose`` does.
+    """
+    if im.format != "TIFF":
+        return 1
+    try:
+        return _PILLOW_ORIENTATION.get(im.getexif().get(0x0112, 1), 1)
+    except TypeError:  # an unhashable value: Pillow's own lookup fails on it too, and turns nothing
+        return 1
+
+
+def _undo_decoder_turn(pixels, turned: int):
+    """``pixels`` (a Pillow image or an (H, W, C) array) with the decoder's turn for orientation ``turned`` undone."""
+    if turned == 1:
+        return pixels
+    undo = _UNDO.get(turned, turned)
+    if isinstance(pixels, np.ndarray):
+        return np.ascontiguousarray(_TRANSPOSE_NP[undo](pixels))
+    return pixels.transpose(_TRANSPOSE[undo])
 
 
 def dct_mode(options: Options) -> str:
@@ -912,6 +947,35 @@ def _error_total(got: np.ndarray, want: np.ndarray, alpha: bool, full: int) -> f
     return total
 
 
+def _plays(src: str, loop: int | None) -> int:
+    """How many times an animation from a ``src`` file plays (0: forever), from the loop value Pillow read from it.
+
+    The formats count differently.  A GIF's loop extension counts the repeats after the first play, and a GIF without
+    one plays once; an APNG's num_plays and a WebP's loop count count every play.  Pillow does not read an AVIF
+    sequence's repetition, and AVIF encoders (Pillow's among them) write one that repeats forever.  Pages of a TIFF
+    have no loop count: made into an animation, they play once.
+    """
+    if src == "GIF":
+        return 1 if loop is None else 0 if loop == 0 else loop + 1
+    if src in ("PNG", "WEBP"):
+        return 0 if loop is None else loop
+    if src == "AVIF":
+        return 0
+    return 1
+
+
+def _loop_value(out: str, plays: int) -> int | None:
+    """The loop value an ``out`` file stores for an animation that plays ``plays`` times (0: forever), in that format's
+    own terms, as ``_plays`` reads them; None where the file stores none (a GIF that plays once)."""
+    if out == "GIF":
+        return 0 if plays == 0 else None if plays == 1 else min(plays - 1, 0xFFFF)
+    if out in ("PNG", "WEBP"):
+        return min(plays, 0xFFFF)
+    if out == "AVIF":
+        return 0  # Pillow's AVIF encoder takes no loop count: its sequences repeat forever
+    return None
+
+
 def _zero_isobmff_timestamps(data: bytes) -> bytes:
     """Clear creation/modification times written by AVIF sequence encoders."""
     buf = bytearray(data)
@@ -1064,8 +1128,9 @@ class _Job:
                 self.exact = False
                 kind = None
         if kind:
+            turned = _decoder_orientation(im)  # the frame is not loaded yet: decode_16bit loads copies of its own
             try:
-                arr = codecs.decode_16bit(lambda: open_image(self.data), indices[0], kind)
+                arr = _undo_decoder_turn(codecs.decode_16bit(lambda: open_image(self.data), indices[0], kind), turned)
                 frames = [Frame(array=arr)]
                 self.actions.append("decoded at full 16-bit precision")
             except (ValueError, OSError) as exc:
@@ -1244,6 +1309,7 @@ class _Job:
         try:
             for i in indices:
                 im.seek(i)
+                turned = _decoder_orientation(im)  # before the load, which turns a TIFF page and deletes the tag
                 im.load()
                 budget -= im.size[0] * im.size[1]
                 if im.size[0] * im.size[1] > self.opts.max_pixels or budget < 0:
@@ -1256,10 +1322,12 @@ class _Job:
                             f"this file has several frames with more than 8 bits per sample ({im.mode}), which "
                             "cannot be kept exactly; split the frames into separate files first"
                         )
-                    rgba = im.convert("RGBA")
+                    rgba = _undo_decoder_turn(im.convert("RGBA"), turned)
                     frames.append(Frame(image=fresh(rgba), duration=im.info.get("duration")))
                 else:
                     frame, removed = self._normalize(im)
+                    if turned != 1:
+                        frame.image = fresh(_undo_decoder_turn(frame.image, turned))
                     removed_entries += removed
                     frames.append(frame)
         except (StripError, Image.DecompressionBombError):
@@ -1298,6 +1366,11 @@ class _Job:
             arr = np.asarray(im).astype(np.uint16)
             key = t if isinstance(t, int) else None
             return Frame(image=_from_array(arr, "I;16"), key=key), 0
+        if mode == "I" and im.format == "PPM":
+            # Pillow opens every 16-bit PGM as a 32-bit "I" image scaled to 0..65535: it is 16-bit grey.
+            arr = np.asarray(im)
+            if arr.min() >= 0 and arr.max() <= 0xFFFF:
+                return Frame(image=_from_array(arr.astype(np.uint16), "I;16")), 0
         if t is not None and mode in ("1", "L", "RGB"):
             rgba = im.convert("RGBA")
             if mode == "RGB":
@@ -1736,8 +1809,21 @@ class _Job:
         if len(frames) > 1 and out != "TIFF":  # pages of a TIFF are documents, not moments of an animation
             frames = self._fold_repeated_frames(frames)
         animated = len(frames) > 1
-        # One representation of timing: whole, non-negative milliseconds (GIF then stores tens of them).
+        # One representation of timing: whole, non-negative milliseconds.  GIF stores tens of them (up to 0xFFFF tens),
+        # so they are rounded here, once, and what is reported as kept is what the file holds.
         durations = [max(0, int(round(f.duration or 0))) for f in frames]
+        if out == "GIF":
+            durations = [min(int(round(d / 10.0)), 0xFFFF) * 10 for d in durations]
+        # The loop count is carried as the number of plays and written in the output format's own terms (_plays).
+        if animated and out != "TIFF":
+            plays = _plays(src, loop)
+            loop = _loop_value(out, plays)
+            if out == "AVIF" and plays != 0:
+                self.warnings.append(
+                    f"AVIF output always repeats forever; the input played {'once' if plays == 1 else f'{plays} times'}"
+                )
+        else:
+            loop = None
         if animated and out != "TIFF":  # pages of a TIFF have no timing
             self.kept.update(frames=len(frames), durations=durations, loop=loop)
         elif len(frames) > 1:
@@ -1774,7 +1860,7 @@ class _Job:
                 img.save(buf, "JPEG", **{**kw, "optimize": False}, **icc_kw)
                 self.actions.append(f"re-encoded JPEG at quality {kw['quality']} (standard Huffman tables)")
         elif out == "WEBP":
-            lossless = bool(self.before.info.get("lossless")) if src == "WEBP" else src in ("PNG", "GIF", "BMP", "TIFF")
+            lossless = bool(self.before.info.get("lossless")) if src == "WEBP" else src not in LOSSY_INPUTS
             self.kept["lossless"] = lossless
             kw = (
                 {"lossless": True, "quality": 100, "method": 6, "exact": True}
@@ -2044,6 +2130,11 @@ class _Job:
             if mode == "P":
                 rgba = _palette_to_rgba(frame)
                 base = Image.frombytes("RGBA", img.size, rgba.tobytes())
+            elif mode == "I;16":
+                # Pillow's own conversion of 16-bit grey clips every sample above 255 to white; scale it instead,
+                # each sample to the nearest 8-bit level.
+                grey = np.asarray(img).astype(np.uint32)
+                base = _from_array(((grey + 128) // 257).astype(np.uint8), "L")
             else:
                 base = img
             if mode_ in ("RGB", "L") and base.mode in ("RGBA", "LA") and out in ("JPEG",):
@@ -2081,6 +2172,8 @@ class _Job:
                 return to("RGB", f"16-bit grayscale reduced to 8 bits for {out}")
             return to("RGBA" if has_alpha else "RGB")
         if out == "GIF":
+            if mode == "I;16":
+                return to("L", "16-bit grayscale reduced to 8 bits for GIF")
             return frame
         if out == "TIFF":
             if mode == "P" and frame.alpha:
@@ -2661,8 +2754,10 @@ def canonical_frames_here(data: bytes, max_pixels: int = DEFAULT_MAX_PIXELS) -> 
                     im.seek(indices[0])
                 kind = codecs.high_bit_depth_kind(im)
                 if kind:
+                    turned = _decoder_orientation(im)
                     try:
-                        return [codecs.decode_16bit(lambda: open_image(data), indices[0], kind)]
+                        arr = codecs.decode_16bit(lambda: open_image(data), indices[0], kind)
+                        return [_undo_decoder_turn(arr, turned)]
                     except (ValueError, OSError):
                         pass  # the same fallback the engine takes
             frames = job._decode_frames(im, indices, animated=len(indices) > 1)

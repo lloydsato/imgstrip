@@ -7,6 +7,36 @@ tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `
 
 ### Fixed
 
+- **A TIFF with an orientation tag is turned once, not twice.** Pillow 13 turns a TIFF page as its Orientation tag says
+  while it loads it, and imgstrip then turned the turned pixels again: a mirrored or upside-down picture came out as
+  stored, and one turned a quarter came out upside down, while the report said the orientation was applied. It
+  happened to every TIFF with an orientation other than 1 (8-bit, 16-bit, every page of a multi-page file), and the
+  checks passed, because they compare the output with what imgstrip meant to write. imgstrip now undoes the decoder's
+  turn as soon as a page is loaded and applies the orientation itself, as for every other format, so
+  `--no-auto-orient` keeps a TIFF's pixels as stored again, and the comparison behind Content Credentials (which
+  applies no orientation) sees the stored pixels of a TIFF too.
+- **Converting an animation keeps how often it plays.** The formats count differently: a GIF's loop count is the
+  number of repeats after the first play, and a GIF without one plays once, while an APNG and a WebP count every play.
+  The number was copied across unchanged, so a GIF that plays once became an APNG or WebP that repeats forever, and a
+  GIF with a loop count of 3 (four plays) an APNG or WebP that played three times; a WebP or APNG that plays once
+  became a GIF that played twice. The number of plays is now kept, and written in the output format's own terms.
+  Pillow's AVIF encoder cannot store a count, and its sequences repeat forever, so an AVIF output of an animation that
+  plays a set number of times now says so in a warning; an AVIF input counts as repeating forever.
+- **16-bit grey is scaled to 8 bits, not clipped.** Writing a 16-bit grey picture (PNG, TIFF, PGM) as JPEG, WebP,
+  AVIF, HEIF, BMP or GIF used Pillow's own conversion, which clips every sample above 255 to white: a full-range
+  picture came out almost all white, and the checks passed, because they compared the output with the clipped copy.
+  Each sample is now scaled to the nearest 8-bit level. GIF output now also warns that the precision was reduced.
+- **A 16-bit PGM converts to every format.** Pillow opens one as a 32-bit integer image, so imgstrip refused any
+  output but PNG and TIFF ("I-mode (32-bit) images can only be written as TIFF") and wrote TIFF with 32-bit samples.
+  It is now treated as the 16-bit grey it is.
+- **WebP output of a lossless input is lossless.** Only PNG, GIF, BMP and TIFF counted as lossless, so a TGA, ICO,
+  QOI, PPM, PCX, SGI, PSD or JPEG 2000 picture became lossy WebP, and a palette graphic from one of them was refused
+  (its dither is what a lossy codec reproduces worst). Now only a picture from a lossy codec (JPEG, AVIF, HEIF, lossy
+  WebP) is written as lossy WebP.
+- **`kept` says what the output stores.** Its loop count is the output's own (`null` for a GIF that plays once, `0`
+  for any AVIF), not the input's, and a GIF's frame durations are the rounded tens of milliseconds the file holds
+  (an APNG's 15, 33 and 7 ms are 20, 30 and 10 ms in a GIF), not the input's.
+
 - **A batch with `--scrub-prnu` now sizes its workers for the memory the scrub needs.** The regrain 2.2.0 added holds
   100 to 200 MB for each strip it works on, whatever the size of the picture, and a 16-bit RGBA picture peaked at 66 to
   78 bytes per pixel where plain cleaning needs 33 to 42. The automatic worker count of a batch (`-j` not given) still
