@@ -22,6 +22,17 @@ tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `
   became a GIF that played twice. The number of plays is now kept, and written in the output format's own terms.
   Pillow's AVIF encoder cannot store a count, and its sequences repeat forever, so an AVIF output of an animation that
   plays a set number of times now says so in a warning; an AVIF input counts as repeating forever.
+- **16-bit grey is scaled to 8 bits, not clipped.** Writing a 16-bit grey picture (PNG, TIFF, PGM) as JPEG, WebP,
+  AVIF, HEIF, BMP or GIF used Pillow's own conversion, which clips every sample above 255 to white: a full-range
+  picture came out almost all white, and the checks passed, because they compared the output with the clipped copy.
+  Each sample is now scaled to the nearest 8-bit level. GIF output now also warns that the precision was reduced.
+- **A 16-bit PGM converts to every format.** Pillow opens one as a 32-bit integer image, so imgstrip refused any
+  output but PNG and TIFF ("I-mode (32-bit) images can only be written as TIFF") and wrote TIFF with 32-bit samples.
+  It is now treated as the 16-bit grey it is.
+- **WebP output of a lossless input is lossless.** Only PNG, GIF, BMP and TIFF counted as lossless, so a TGA, ICO,
+  QOI, PPM, PCX, SGI, PSD or JPEG 2000 picture became lossy WebP, and a palette graphic from one of them was refused
+  (its dither is what a lossy codec reproduces worst). Now only a picture from a lossy codec (JPEG, AVIF, HEIF, lossy
+  WebP) is written as lossy WebP.
 - **`kept` says what the output stores.** Its loop count is the output's own (`null` for a GIF that plays once, `0`
   for any AVIF), not the input's, and a GIF's frame durations are the rounded tens of milliseconds the file holds
   (an APNG's 15, 33 and 7 ms are 20, 30 and 10 ms in a GIF), not the input's.

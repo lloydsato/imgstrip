@@ -179,7 +179,7 @@ The default mode's guarantee is non-interference up to an equivalence relation: 
 |---|---|---|---|
 | Output format | No `--format` | 3 bits per file | `--format` |
 | Chroma subsampling (4:4:4, 4:2:2, 4:2:0) | JPEG to JPEG; AVIF or HEIF output from AVIF, HEIF, JPEG or WebP | 1.6 bits | Convert to a format that does not take it from the input |
-| Lossless or lossy | WebP output (lossless input stays lossless) | 1 bit | `--format` to another format |
+| Lossless or lossy | WebP output (lossless input stays lossless: only a JPEG, AVIF, HEIF or lossy WebP input gives lossy WebP) | 1 bit | `--format` to another format |
 | CMYK | JPEG and TIFF keep a CMYK picture in CMYK | 1 bit | `--format png` (converted to RGB) |
 | 16 bits per sample | PNG and TIFF keep 16-bit samples, even when 8 bits would hold them | 1 bit | `--format jpeg` or another 8-bit format |
 | A rebuilt colour profile | `--icc sanitize` only: the colour space, from the input's profile | the profile's colorimetric data | The default `--icc convert` |

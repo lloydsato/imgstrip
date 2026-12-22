@@ -90,6 +90,10 @@ EXTENSIONS = {
     "HEIF": (".heic", ".heif", ".hif"),
 }
 DEFAULT_QUALITY = {"JPEG": 95, "WEBP": 95, "AVIF": 90, "HEIF": 90}
+# Inputs whose pictures came out of a lossy codec.  WebP output of anything else (PNG, GIF, BMP, TIFF, and the formats
+# that are written as PNG by default: TGA, ICO, QOI, PPM, PCX, SGI, PSD, ...) is lossless, as its input was; a lossy
+# WebP input stays lossy and a lossless one lossless.
+LOSSY_INPUTS = frozenset({"JPEG", "AVIF", "HEIF"})
 ANIMATED_FORMATS = {"GIF", "PNG", "WEBP", "AVIF", "TIFF"}
 ICC_CAPABLE = {"JPEG", "PNG", "WEBP", "TIFF", "AVIF", "HEIF"}
 
@@ -1362,6 +1366,11 @@ class _Job:
             arr = np.asarray(im).astype(np.uint16)
             key = t if isinstance(t, int) else None
             return Frame(image=_from_array(arr, "I;16"), key=key), 0
+        if mode == "I" and im.format == "PPM":
+            # Pillow opens every 16-bit PGM as a 32-bit "I" image scaled to 0..65535: it is 16-bit grey.
+            arr = np.asarray(im)
+            if arr.min() >= 0 and arr.max() <= 0xFFFF:
+                return Frame(image=_from_array(arr.astype(np.uint16), "I;16")), 0
         if t is not None and mode in ("1", "L", "RGB"):
             rgba = im.convert("RGBA")
             if mode == "RGB":
@@ -1851,7 +1860,7 @@ class _Job:
                 img.save(buf, "JPEG", **{**kw, "optimize": False}, **icc_kw)
                 self.actions.append(f"re-encoded JPEG at quality {kw['quality']} (standard Huffman tables)")
         elif out == "WEBP":
-            lossless = bool(self.before.info.get("lossless")) if src == "WEBP" else src in ("PNG", "GIF", "BMP", "TIFF")
+            lossless = bool(self.before.info.get("lossless")) if src == "WEBP" else src not in LOSSY_INPUTS
             self.kept["lossless"] = lossless
             kw = (
                 {"lossless": True, "quality": 100, "method": 6, "exact": True}
@@ -2121,6 +2130,11 @@ class _Job:
             if mode == "P":
                 rgba = _palette_to_rgba(frame)
                 base = Image.frombytes("RGBA", img.size, rgba.tobytes())
+            elif mode == "I;16":
+                # Pillow's own conversion of 16-bit grey clips every sample above 255 to white; scale it instead,
+                # each sample to the nearest 8-bit level.
+                grey = np.asarray(img).astype(np.uint32)
+                base = _from_array(((grey + 128) // 257).astype(np.uint8), "L")
             else:
                 base = img
             if mode_ in ("RGB", "L") and base.mode in ("RGBA", "LA") and out in ("JPEG",):
@@ -2158,6 +2172,8 @@ class _Job:
                 return to("RGB", f"16-bit grayscale reduced to 8 bits for {out}")
             return to("RGBA" if has_alpha else "RGB")
         if out == "GIF":
+            if mode == "I;16":
+                return to("L", "16-bit grayscale reduced to 8 bits for GIF")
             return frame
         if out == "TIFF":
             if mode == "P" and frame.alpha:

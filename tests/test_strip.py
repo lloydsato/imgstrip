@@ -641,6 +641,61 @@ def test_tiff_pages_are_each_turned_once():
         assert np.array_equal(np.asarray(out.convert("RGB")), np.asarray(page.transpose(_TRANSPOSE[6]))), i
 
 
+@pytest.mark.parametrize("fmt", ["TGA", "ICO", "QOI", "PPM", "PCX", "SGI", "PNG", "BMP"])
+def test_webp_output_of_a_lossless_input_is_lossless(fmt):
+    """Lossy WebP used to be written for every input but PNG, GIF, BMP and TIFF, which damaged lossless pictures and
+    refused palette graphics (their dither is what a lossy codec reproduces worst)."""
+    photo = Image.fromarray(fixtures.photo(64, 48))
+    src = photo.convert("P") if fmt in ("TGA", "ICO", "PCX", "PNG", "BMP") else photo
+    buf = io.BytesIO()
+    src.save(buf, fmt)
+    result = strip_image(buf.getvalue(), Options(format="webp"))
+    assert result.kept["lossless"] is True and result.pixels_exact
+    want = np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
+    assert np.array_equal(np.asarray(decode(result.data).convert("RGB")), want)
+
+
+def test_webp_output_of_a_lossy_input_stays_lossy():
+    buf = io.BytesIO()
+    Image.fromarray(fixtures.photo(64, 48)).save(buf, "JPEG")
+    assert strip_image(buf.getvalue(), Options(format="webp")).kept["lossless"] is False
+
+
+def _grey16_gradient() -> np.ndarray:
+    return np.linspace(0, 65535, 96).astype(np.uint16)[None].repeat(16, 0)
+
+
+@pytest.mark.parametrize("source", ["PNG", "PGM"])
+@pytest.mark.parametrize(
+    "out, tolerance",
+    [("jpeg", 2), ("webp", 0), ("bmp", 0), ("gif", 0), ("avif", 2)] + ([("heif", 2)] if heif_available() else []),
+)
+def test_16bit_grey_is_scaled_to_8_bits_not_clipped(source, out, tolerance):
+    """Pillow's conversion of 16-bit grey to 8 bits clips every sample above 255 to white; imgstrip scales it.  A 16-bit
+    PGM (which Pillow opens as a 32-bit "I" image) is 16-bit grey too, and converts to every format."""
+    grey = _grey16_gradient()
+    if source == "PNG":
+        buf = io.BytesIO()
+        Image.fromarray(grey).save(buf, "PNG")
+        data = buf.getvalue()
+    else:
+        data = b"P5\n96 16\n65535\n" + grey.astype(">u2").tobytes()
+    result = strip_image(data, Options(format=out))
+    assert any("reduced to 8 bits" in w for w in result.warnings)
+    got = np.asarray(decode(result.data).convert("L")).astype(int)
+    want = ((grey.astype(np.uint32) + 128) // 257).astype(int)
+    assert np.abs(got - want).max() <= tolerance
+
+
+@pytest.mark.parametrize("out", ["png", "tiff"])
+def test_16bit_pgm_keeps_16_bits(out):
+    grey = _grey16_gradient()
+    result = strip_image(b"P5\n96 16\n65535\n" + grey.astype(">u2").tobytes(), Options(format=out))
+    im = decode(result.data)
+    assert im.mode == "I;16" and result.kept["depth"] == 16  # TIFF was written as 32-bit integers
+    assert np.array_equal(np.asarray(im).astype(np.uint16), grey)
+
+
 def test_wrong_extension_detected_by_content(tmp_path):
     buf = io.BytesIO()
     Image.fromarray(fixtures.photo(20, 10)).save(buf, "PNG")
