@@ -3,6 +3,12 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
+## Unreleased
+
+### Documentation
+
+- The README says how to install, update and remove the Linux packages.
+
 ## [2.3.0]
 
 imgstrip can now be installed on Linux without Python, from a `.deb` or an `.rpm`. The fixes are for TIFFs with an
