@@ -3,7 +3,10 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
-## Unreleased
+## [2.3.0]
+
+imgstrip can now be installed on Linux without Python, from a `.deb` or an `.rpm`. The fixes are for TIFFs with an
+orientation tag, converted animations, 16-bit grey pictures and lossless WebP output.
 
 ### Added
 
