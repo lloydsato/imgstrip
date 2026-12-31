@@ -22,7 +22,8 @@ go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
 NFPM="$(go env GOPATH)/bin/nfpm" packaging/linux/build.sh
 ```
 
-The packages land in `dist/`. Test one in a clean container (this also uninstalls it and looks for leftovers):
+The packages land in `dist/`, replacing earlier ones for the same architecture. Test one in a clean container (this
+also uninstalls it and looks for leftovers):
 
 ```console
 docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux:/t:ro" debian:bookworm sh /t/test-install.sh /dist

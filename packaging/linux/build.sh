@@ -36,10 +36,16 @@ version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$root/src/imgstrip/__init__.
 
 rm -rf "${work:?}"
 mkdir -p "$stage/opt/imgstrip" "$work/source" "$work/wheel" "$cache" "$dist"
+# An earlier version left here would be picked up by test-install.sh along with, or instead of, the new one.
+rm -f "$dist"/imgstrip_*_"$arch".deb "$dist"/imgstrip-*."$machine".rpm
 
 tarball=cpython-$PY_VERSION+$PY_RELEASE-$machine-unknown-linux-gnu-install_only_stripped.tar.gz
-[ -f "$cache/$tarball" ] || curl -fsSL -o "$cache/$tarball" "$PY_MIRROR/$PY_RELEASE/$tarball"
-echo "$sha  $cache/$tarball" | sha256sum -c -
+# Only a complete, checked download gets the final name, so an interrupted one is not taken for the real file next time.
+if ! echo "$sha  $cache/$tarball" | sha256sum -c - 2>/dev/null; then
+    curl -fsSL -o "$cache/$tarball.part" "$PY_MIRROR/$PY_RELEASE/$tarball"
+    echo "$sha  $cache/$tarball.part" | sha256sum -c -
+    mv "$cache/$tarball.part" "$cache/$tarball"
+fi
 tar -xzf "$cache/$tarball" -C "$stage/opt/imgstrip" --no-same-owner
 
 home=$stage/opt/imgstrip/python
@@ -92,7 +98,7 @@ newest=$(find "$stage" -type f \( -name '*.so*' -o -name "python$minor" \) -exec
 echo "newest glibc symbol in the package: $newest (limit GLIBC_2.$GLIBC_MINOR)"
 [ "${newest#GLIBC_2.}" -le "$GLIBC_MINOR" ] || exit 1
 
-cp "$here/nfpm.yaml" "$here/imgstrip" "$here/imgstrip-web" "$here/imgstrip-web.desktop" "$work/"
+cp "$here/nfpm.yaml" "$here/imgstrip" "$here/imgstrip-web" "$here/imgstrip-web.desktop" "$here/postrm" "$work/"
 cp "$root/src/imgstrip/web/static/favicon.svg" "$work/imgstrip.svg"
 cat "$here/copyright" "$root/LICENSE" >"$work/copyright"
 

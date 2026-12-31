@@ -71,6 +71,6 @@ jobs:
           merge-multiple: true
           path: dist/
       - run: cd dist && sha256sum -- *.deb *.rpm > SHA256SUMS && cat SHA256SUMS
-      - run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+      - run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}

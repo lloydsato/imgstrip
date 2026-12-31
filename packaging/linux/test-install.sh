@@ -31,6 +31,21 @@ for name in ("a.jpg", "b.heic"):
     done
     imgstrip --require-sandbox --check out/*
 
+    # Every library comes with its licence, in its own directory or in the copyright file.
+    "$python" -I -c '
+from importlib.metadata import distributions
+
+notes = open("/usr/share/doc/imgstrip/copyright", encoding="utf-8").read()
+missing = [
+    d.name
+    for d in distributions()
+    if not any("licen" in str(f).lower() or "copying" in str(f).lower() for f in d.files or ())
+    and f"* {d.name} (" not in notes
+]
+if missing:
+    raise SystemExit(f"no licence in the package for: {missing}")
+'
+
     # The web app starts and serves its page.
     imgstrip-web --no-browser --port 8765 >web.log 2>&1 &
     server=$!
@@ -86,4 +101,5 @@ if [ -e /opt/imgstrip ]; then
     find /opt/imgstrip | head >&2
     exit 1
 fi
+[ -d /opt ] || { echo "removing the package removed /opt too" >&2; exit 1; }
 echo "PASS"

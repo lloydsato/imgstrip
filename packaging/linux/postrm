@@ -1,0 +1,3 @@
+#!/bin/sh
+# dpkg deletes every directory it has just emptied, and no Debian or Ubuntu package owns /opt.  Put it back.
+[ -e /opt ] || [ -L /opt ] || mkdir -m 755 /opt || true

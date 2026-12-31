@@ -39,6 +39,8 @@ overrides:
     depends: ["libc6 (>= 2.34)"]
     recommends: [xdg-utils, libimage-exiftool-perl]
     suggests: [imagemagick, ffmpeg]
+    scripts:
+      postremove: postrm
   rpm:
     depends: ["glibc >= 2.34"]
     recommends: [xdg-utils, perl-Image-ExifTool]
