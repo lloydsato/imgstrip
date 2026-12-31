@@ -3,7 +3,16 @@
 All notable changes to imgstrip. Versions follow [semantic versioning](https://semver.org/); each released version is
 tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `CITATION.cff`).
 
-## Unreleased
+## [2.3.0]
+
+imgstrip can now be installed on Linux without Python, from a `.deb` or an `.rpm`. The fixes are for TIFFs with an
+orientation tag, converted animations, 16-bit grey pictures and lossless WebP output.
+
+### Added
+
+- **Linux packages.** `packaging/linux/build.sh` makes a `.deb` and an `.rpm` for x86-64 and arm64 that carry their own
+  Python and libraries, so imgstrip installs on Debian 12, Ubuntu 22.04, RHEL 9, Fedora and newer without `pip`, with
+  a menu entry for the web app. A workflow tests them in clean containers and attaches them to each GitHub release.
 
 ### Fixed
 
