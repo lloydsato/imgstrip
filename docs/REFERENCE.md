@@ -27,7 +27,7 @@ clean    DSCN0010.clean.jpg (JPEG 640x480)
 
 ## Install
 
-Requires Python 3.11+.
+Requires Python 3.11+, except for the Linux packages (`.deb` and `.rpm`), which bring their own: see the [README](https://github.com/lloydsato/imgstrip#quick-start).
 
 ```console
 pip install .            # installs Pillow, numpy and pillow-heif (for iPhone HEIC photos)

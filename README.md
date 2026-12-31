@@ -79,13 +79,22 @@ Your original file is never touched. The clean copy is saved next to it.
 
 ## Quick start
 
-You need **Python 3.11 or newer**.
+**With pip**, on any system with **Python 3.11 or newer**:
 
 ```console
 pip install imgstrip
 ```
 
 Prefer to keep it out of your main Python setup? `pipx install imgstrip` and `uv tool install imgstrip` work too.
+
+**On Linux without Python**, download the `.deb` or `.rpm` for your computer from the [latest release](https://github.com/lloydsato/imgstrip/releases/latest). `amd64` and `x86_64` are for Intel and AMD processors, `arm64` and `aarch64` for ARM. Then, in the folder you saved it to:
+
+```console
+sudo apt install ./imgstrip_*_$(dpkg --print-architecture).deb    # Debian 12, Ubuntu 22.04 or newer
+sudo dnf install ./imgstrip-*.$(uname -m).rpm                     # Fedora, RHEL 9 or newer
+```
+
+The package has everything in it, signing support too, and adds the web app to your applications menu. It does not update itself: for a new version, delete the old download, then download and install the new package the same way. To remove it, run `sudo apt remove imgstrip` or `sudo dnf remove imgstrip`.
 
 Then try it:
 
@@ -112,7 +121,7 @@ cd imgstrip
 pip install .
 ```
 
-Signing cleaned images with a Content Credential (C2PA) is optional and needs an extra, because it brings a native library:
+The Linux packages already include signing support. With pip, signing cleaned images with a Content Credential (C2PA) is optional and needs an extra, because it brings a native library:
 
 ```console
 pip install 'imgstrip[c2pa]'
