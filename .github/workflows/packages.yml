@@ -1,0 +1,76 @@
+name: Linux packages
+
+# Builds the .deb and .rpm (see packaging/linux/README.md), installs each one in clean containers, and attaches them to
+# the GitHub release when one is published.
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - "packaging/linux/**"
+      - "pyproject.toml"
+      - ".github/workflows/packages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches package version
+        if: github.event_name == 'release'
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/imgstrip/__init__.py)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Release tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+      - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+      - run: NFPM="$(go env GOPATH)/bin/nfpm" packaging/linux/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ["debian:bookworm", "ubuntu:22.04", "rockylinux:9", "fedora:latest"]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: dist/
+      - run: >-
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux:/t:ro"
+          ${{ matrix.image }} sh /t/test-install.sh /dist
+
+  attach:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist/
+      - run: cd dist && sha256sum -- *.deb *.rpm > SHA256SUMS && cat SHA256SUMS
+      - run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

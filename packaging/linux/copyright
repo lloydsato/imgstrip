@@ -1,0 +1,12 @@
+imgstrip is released under the BSD 3-Clause License, printed below.
+
+This package also contains, under /opt/imgstrip/python, software under its own licences:
+
+* CPython, built by python-build-standalone (lib/python3.13/LICENSE.txt).
+* The Python libraries in lib/python3.13/site-packages; each one's *.dist-info directory holds its licence.
+* The pillow-heif wheel contains libheif and libde265 (LGPL-3.0) and x265 (GPL-2.0), so that wheel is GPL-2.0.
+  Sources: https://github.com/strukturag/libheif, https://github.com/strukturag/libde265 and
+  https://github.com/Multicorewareinc/x265 (the versions are named in the wheel's LICENSES_bundled.txt).
+
+-------------------------------------------------------------------------------
+

@@ -5,6 +5,12 @@ tagged `vX.Y.Z` in the repository and archived on Zenodo with its own DOI (see `
 
 ## Unreleased
 
+### Added
+
+- **Linux packages.** `packaging/linux/build.sh` makes a `.deb` and an `.rpm` for x86-64 and arm64 that carry their own
+  Python and libraries, so imgstrip installs on Debian 12, Ubuntu 22.04, RHEL 9, Fedora and newer without `pip`, with
+  a menu entry for the web app. A workflow tests them in clean containers and attaches them to each GitHub release.
+
 ### Fixed
 
 - **A TIFF with an orientation tag is turned once, not twice.** Pillow 13 turns a TIFF page as its Orientation tag says

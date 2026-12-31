@@ -1,0 +1,5 @@
+#!/opt/imgstrip/python/bin/python3 -I
+from imgstrip.cli import entry
+
+if __name__ == "__main__":
+    entry()

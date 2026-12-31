@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=imgstrip
+GenericName=Image metadata remover
+Comment=Remove metadata and hidden data from pictures
+Exec=imgstrip-web
+Icon=imgstrip
+# The terminal shows that the local server is running; closing it stops the server and deletes the cleaned files.
+Terminal=true
+Categories=Graphics;
+Keywords=exif;metadata;privacy;photo;

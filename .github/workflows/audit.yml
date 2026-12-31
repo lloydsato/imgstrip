@@ -21,3 +21,14 @@ jobs:
           python-version: "3.12"
       - run: pip install -e '.[c2pa]' pip-audit
       - run: pip-audit --skip-editable
+
+  # The .deb and .rpm carry these exact versions; a finding here means a new release with a newer lock is needed.
+  linux-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pip-audit
+      - run: pip-audit --require-hashes --disable-pip -r packaging/linux/requirements.lock

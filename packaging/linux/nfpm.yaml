@@ -1,0 +1,45 @@
+# Read by build.sh from its staging directory: the paths below are relative to that.
+name: imgstrip
+arch: ${ARCH}
+version: ${VERSION}
+release: 1
+section: graphics
+maintainer: Lloyd Sato <58398744+lloydsato@users.noreply.github.com>
+vendor: Lloyd Sato
+homepage: https://github.com/lloydsato/imgstrip
+license: BSD-3-Clause
+description: |
+  Remove all metadata and hidden data from images.
+  imgstrip rebuilds a picture from its pixels and checks the result before saving it. This package carries its own
+  Python and image libraries under /opt/imgstrip.
+
+contents:
+  - src: stage/opt/imgstrip
+    dst: /opt/imgstrip
+    type: tree
+  - src: imgstrip
+    dst: /usr/bin/imgstrip
+    file_info: {mode: 0755}
+  - src: imgstrip-web
+    dst: /usr/bin/imgstrip-web
+    file_info: {mode: 0755}
+  - src: imgstrip-web.desktop
+    dst: /usr/share/applications/imgstrip-web.desktop
+    file_info: {mode: 0644}
+  - src: imgstrip.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/imgstrip.svg
+    file_info: {mode: 0644}
+  - src: copyright
+    dst: /usr/share/doc/imgstrip/copyright
+    file_info: {mode: 0644}
+
+# The independent readers imgstrip uses to double-check its output when they are installed.
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.34)"]
+    recommends: [xdg-utils, libimage-exiftool-perl]
+    suggests: [imagemagick, ffmpeg]
+  rpm:
+    depends: ["glibc >= 2.34"]
+    recommends: [xdg-utils, perl-Image-ExifTool]
+    suggests: [ImageMagick, ffmpeg-free]
